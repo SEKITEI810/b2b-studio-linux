@@ -163,6 +163,36 @@ struct Deck {
 
   bool endedSent = false;
 
+  // Jog (spec 4.3 jog/jogfeel). Semantics established from the page
+  // code (sitejs main bundle, jogTouch/jogMove/setJogFeel):
+  //  - `hand` is a signed rate in track-seconds per second, sent on
+  //    every move; jogTouch sends hand:0 — the record is grabbed and
+  //    held still. Waveform scrub clamps to +/-20, the wheel to +/-64.
+  //  - scratch=true (vinyl top surface, waveform touch): the deck's
+  //    audible rate IS the hand rate.
+  //  - scratch=false (edge touch / CDJ mode): pitch bend — the rate
+  //    is the transport rate scaled by (1 + hand); nudge sends
+  //    hand ~ +/-0.15..0.4.
+  //  - jogfeel maps the 0..1 knobs: mass = .4+1.8k (platter inertia),
+  //    touch = .5+1.5k, brake = .02+4k^3.5 SECONDS (the page stores
+  //    it as jogBrakeSec; default .02). mass/touch are consumed here
+  //    as the smoothing time-constant scale (their exact worklet
+  //    physics are 推定 until the deck worklet is analysed).
+  // While jogging, renderBlock integrates jogRateSm into the anchor
+  // one frame at a time, so posAt() stays exact for the reporter.
+  bool jogActive = false;
+  bool jogScratch = false;
+  double jogHand = 0.0;
+  double jogRateSm = 0.0;   // mass-smoothed audible rate while jogging
+  double jogMass = 1.3;     // setJogFeel at knob 0.5
+  double jogTouchP = 1.25;  // setJogFeel at knob 0.5
+  double jogBrakeSec = 0.02;
+  // Release wind-up: after a non-deadStop release while playing, the
+  // rate ramps linearly from rampFromRate to effRate() over
+  // jogBrakeSec, starting at anchorFrame (posAt integrates it).
+  bool jogRamp = false;
+  double rampFromRate = 0.0;
+
   const DeckBuffer* buf() const {
     auto it = buffers.find(activeId);
     return it == buffers.end() ? nullptr : &it->second;
@@ -176,13 +206,27 @@ struct Deck {
   // Deck position [s] at engine frame f (device rate devRate).
   double posAt(int64_t f, double devRate) const {
     if (f <= anchorFrame || !playing) return anchorPosSec;
-    double p = anchorPosSec + double(f - anchorFrame) / devRate * effRate();
+    double elapsed = double(f - anchorFrame) / devRate;
+    double rNow = jogActive ? jogRateSm : effRate();
+    double adv;
+    if (!jogActive && jogRamp && jogBrakeSec > 0) {
+      // Integral of the linear release ramp, then plain sailing.
+      double r1 = effRate(), T = jogBrakeSec;
+      if (elapsed >= T)
+        adv = (rampFromRate + r1) * 0.5 * T + r1 * (elapsed - T);
+      else
+        adv = rampFromRate * elapsed +
+              (r1 - rampFromRate) * elapsed * elapsed / (2 * T);
+    } else {
+      adv = elapsed * rNow;
+    }
+    double p = anchorPosSec + adv;
     double dur = durationSec();
     if (loopActive && loopEndSec > loopStartSec) {
       double len = loopEndSec - loopStartSec;
-      if (effRate() > 0 && p >= loopEndSec)
+      if (rNow > 0 && p >= loopEndSec)
         p = loopStartSec + std::fmod(p - loopStartSec, len);
-      else if (effRate() < 0 && p <= loopStartSec)
+      else if (rNow < 0 && p <= loopStartSec)
         p = loopEndSec - std::fmod(loopStartSec - p, len);
     }
     if (p < 0) p = 0;
@@ -196,6 +240,8 @@ struct DeckEvent {
   int deck;
   double posSec;
   int64_t atFrame;
+  int kind = 0;   // 0 = ended, 1 = anchored (jog release), 2 = bend
+  double k = 0;   // bend coefficient (kind 2)
 };
 
 struct Graph {
@@ -318,9 +364,43 @@ struct Graph {
         Deck& dk = decks[d];
         const DeckBuffer* b = dk.buf();
         if (!b || b->frames == 0) continue;
-        double posSec = dk.posAt(f, devRate_);
+        double posSec;
+        if (dk.jogActive) {
+          // Jog integration: ease the audible rate toward the hand
+          // (scratch) or the bent transport rate (edge/CDJ), with the
+          // mass as the inertia time constant, and step the anchor
+          // one frame. Position follows the hand; a still hand
+          // (hand == 0) freezes the record.
+          double target = dk.jogScratch
+                              ? dk.jogHand
+                              : dk.effRate() * (1.0 + dk.jogHand);
+          double tau = 0.02 * dk.jogMass;  // seconds (推定 scale)
+          double a = 1.0 - std::exp(-1.0 / (tau * devRate_));
+          dk.jogRateSm += (target - dk.jogRateSm) * a;
+          if (dk.playing) {
+            double np = dk.anchorPosSec + dk.jogRateSm / devRate_;
+            double dur = dk.durationSec();
+            if (dk.loopActive && dk.loopEndSec > dk.loopStartSec) {
+              double len = dk.loopEndSec - dk.loopStartSec;
+              if (dk.jogRateSm > 0 && np >= dk.loopEndSec)
+                np = dk.loopStartSec + std::fmod(np - dk.loopStartSec, len);
+              else if (dk.jogRateSm < 0 && np <= dk.loopStartSec)
+                np = dk.loopEndSec - std::fmod(dk.loopStartSec - np, len);
+            }
+            if (np < 0) np = 0;
+            if (dur > 0 && np > dur) np = dur;
+            dk.anchorPosSec = np;
+          }
+          dk.anchorFrame = f;
+          posSec = dk.anchorPosSec;
+        } else {
+          posSec = dk.posAt(f, devRate_);
+        }
         double sl = 0, sr = 0;
-        if (dk.playing && posSec >= 0 && posSec < dk.durationSec()) {
+        // Audible while playing, or while scratching a paused deck
+        // (cue scrub; 推定 — the worklet defines the official gate).
+        bool audible = dk.playing || (dk.jogActive && dk.jogScratch);
+        if (audible && posSec >= 0 && posSec < dk.durationSec()) {
           double sp = posSec * b->rate;  // source frame position
           int64_t i0 = int64_t(sp);
           double frac = sp - double(i0);
@@ -334,16 +414,20 @@ struct Graph {
           else
             sr = sl;
         }
-        // End-of-track: stop the deck and report once (spec 4.2.1 ended).
-        if (dk.playing && !dk.loopActive && dk.effRate() > 0 &&
-            posSec >= dk.durationSec() && !dk.endedSent) {
+        // End-of-track: stop the deck and report once (spec 4.2.1
+        // ended). Suppressed while jogging: the hand owns the
+        // playhead and may hold the deck at the boundary.
+        if (dk.playing && !dk.jogActive && !dk.loopActive &&
+            dk.effRate() > 0 && posSec >= dk.durationSec() &&
+            !dk.endedSent) {
           dk.endedSent = true;
           dk.playing = false;
           dk.anchorFrame = f;
           dk.anchorPosSec = dk.durationSec();
           pendingEvents.push_back({d, dk.anchorPosSec, f});
-        } else if (dk.playing && !dk.loopActive && dk.effRate() < 0 &&
-                   posSec <= 0 && dk.anchorPosSec > 0 && !dk.endedSent) {
+        } else if (dk.playing && !dk.jogActive && !dk.loopActive &&
+                   dk.effRate() < 0 && posSec <= 0 && dk.anchorPosSec > 0 &&
+                   !dk.endedSent) {
           dk.endedSent = true;
           dk.playing = false;
           dk.anchorFrame = f;

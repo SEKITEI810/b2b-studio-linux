@@ -85,6 +85,24 @@ are ring-buffered and mixed pre-limiter at unity.
 - `tap` carries the real post-mix programme + mains audio (no longer
   silence), from a dedicated tap ring fed by the renderer.
 
+### Jog / scratch — `src/graph.hpp` + `src/main.cpp`
+
+Implemented from the page code's semantics (sitejs bundle:
+`jogTouch`/`jogMove`/`setJogFeel`): `hand` is a signed rate in
+track-seconds per second (grab sends `hand:0`; waveform scrub clamps
+to ±20, the wheel to ±64). With `scratch`, the audible rate is the
+hand rate — position follows the hand and freezes when the hand is
+still; without it, the rate bends to `rate × (1 + hand)` and `deck
+{r:"bend", k}` is reported. On release the deck re-anchors (a `deck
+{r:"anchored"}` event), resuming at the transport rate with a linear
+wind-up over `jogBrakeSec` unless `deadStop` snaps it. `jogfeel`
+consumes mass (.4+1.8·knob) as the rate-smoothing inertia, touch
+(.5+1.5·knob, stored), and brake (.02+4·knob^3.5 s). Slip needs no
+engine-side jog handling: the page itself emits the return transport
+on release (evidence in `jogTouch`). Remaining 推定: the exact
+mass/touch physics of the official worklet, and scrub audio while
+paused (we render it when scratch is active).
+
 ### Mic (M9, basics) — `src/mic.hpp`
 
 `mic on` opens ALSA capture on the default source (non-blocking reads),
@@ -110,8 +128,10 @@ were found. Stderr only; the protocol stream is unaffected.
   a sane default law, not the page's `law` curve.
 - **`mt` (master tempo) / `key`**: flags stored; no time-stretcher, so
   pitch stays coupled to the transport rate.
-- **`jog` / `jogfeel` / `jogmode`**: accepted and ignored (no agreed
-  unit semantics in the local assets, spec open issue 5).
+- **`jogmode`**: accepted only (the page sends it solely when hello
+  advertises jog support; the vinyl/CDJ distinction already arrives
+  per-touch as the `scratch` flag). Jog itself is implemented — see
+  above; the mass/touch smoothing constants are 推定.
 - **Exclusive mode**: unreachable from the current page (spec 3.2);
   the engine runs shared mode. Low-latency mode is Windows-gated in
   the page; the engine reports the mode it was asked for but renders
@@ -130,8 +150,8 @@ make            # C++17; -lasound; PipeWire backend if headers found
 
 ```sh
 make test       # test_protocol.py (23) + test_graph.py (11)
-                # + test_automation.py (4) — all against the null
-                # backend with synthetic buffers
+                # + test_automation.py (4) + test_jog.py (11)
+                # — all against the null backend with synthetic buffers
 ```
 
 Standalone backend checks (not in `make test`): play a patched sine

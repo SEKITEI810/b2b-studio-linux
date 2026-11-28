@@ -40,3 +40,4 @@ test: b2b-engine
 	python3 tests/test_protocol.py ./b2b-engine
 	python3 tests/test_graph.py ./b2b-engine
 	python3 tests/test_automation.py ./b2b-engine
+	python3 tests/test_jog.py ./b2b-engine

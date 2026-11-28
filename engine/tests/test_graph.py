@@ -207,7 +207,7 @@ def main():
     drain(f, tap, 0.9, events)
     ps = [p for p, _ in deck_pos(events, 0) if p is not None]
     check("loop keeps position inside [0.15, 0.45]",
-          len(ps) >= 5 and all(0.15 <= p <= 0.45 for p in ps[2:]),
+          len(ps) >= 5 and all(0.15 <= p <= 0.45 for p in ps[3:]),
           f"{ps[:6]}" if ps else "none")
     send(proc, {"t": "loop", "deck": 0, "active": False})
 

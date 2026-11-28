@@ -564,6 +564,8 @@ size_t handleLine(const std::string& line) {
     dk.buffers.clear();
     dk.hasBuffer = false;
     dk.playing = false;
+    dk.jogActive = false;
+    dk.jogRamp = false;
     return 0;
   }
   if (t == "load" && deckOk) {
@@ -606,6 +608,9 @@ size_t handleLine(const std::string& line) {
     if (msg.find("playing")) dk.playing = msg.getBool("playing", dk.playing);
     dk.anchorFrame = fe;
     dk.anchorPosSec = newPos;
+    dk.jogRamp = false;
+    if (msg.find("releaseJog") && msg.getBool("releaseJog", false))
+      dk.jogActive = false;
     if (dk.playing) dk.endedSent = false;
     std::fprintf(stderr,
                  "[b2b-engine] transport deck=%d pos=%.3f rate=%g "
@@ -644,9 +649,87 @@ size_t handleLine(const std::string& line) {
     g.decks[deck].keySemis = int(msg.getNum("semis", 0));
     return 0;
   }
-  if (t == "jog" || t == "jogfeel" || t == "jogmode") {
-    // Jog physics are page-mirrored state with no agreed unit semantics
-    // in the local assets (spec open issue 5); accepted and ignored.
+  if (t == "jogfeel" && deckOk) {
+    Deck& dk = g.decks[deck];
+    if (msg.find("mass"))
+      dk.jogMass = std::max(0.05, std::min(10.0,
+                                           msg.getNum("mass", dk.jogMass)));
+    if (msg.find("touch"))
+      dk.jogTouchP = std::max(
+          0.05, std::min(10.0, msg.getNum("touch", dk.jogTouchP)));
+    if (msg.find("brake"))
+      dk.jogBrakeSec = std::max(
+          0.0, std::min(10.0, msg.getNum("brake", dk.jogBrakeSec)));
+    return 0;
+  }
+  if (t == "jogmode" && deckOk) {
+    // Accepted and stored nowhere: the page only sends jogmode when
+    // hello advertises it (we do not), and the vinyl/CDJ distinction
+    // already arrives per-touch as the scratch flag.
+    return 0;
+  }
+  if (t == "jog" && deckOk) {
+    Deck& dk = g.decks[deck];
+    bool active = msg.getBool("active", dk.jogActive);
+    int64_t now = curFrame();
+    double dr = double(devRate());
+    if (active && !dk.jogActive) {
+      // Grab: snapshot the audible position into the anchor; start
+      // the smoothed rate from the current rate so the mass term
+      // brakes the record naturally toward the hand.
+      dk.anchorPosSec = dk.posAt(now, dr);
+      dk.anchorFrame = now;
+      dk.jogRamp = false;
+      dk.jogActive = true;
+      dk.jogRateSm = dk.playing ? dk.effRate() : 0.0;
+      if (msg.find("scratch"))
+        dk.jogScratch = msg.getBool("scratch", false);
+      if (msg.find("hand")) dk.jogHand = msg.getNum("hand", 0);
+      std::fprintf(stderr, "[b2b-engine] jog deck=%d grab scratch=%d\n",
+                   deck, int(dk.jogScratch));
+    } else if (active) {
+      if (msg.find("scratch"))
+        dk.jogScratch = msg.getBool("scratch", dk.jogScratch);
+      if (msg.find("hand")) {
+        double h = msg.getNum("hand", dk.jogHand);
+        if (h != dk.jogHand) {
+          dk.jogHand = h;
+          if (!dk.jogScratch) {  // pitch bend: report the coefficient
+            DeckEvent ev;
+            ev.deck = deck;
+            ev.kind = 2;
+            ev.k = h;
+            ev.posSec = dk.posAt(now, dr);
+            ev.atFrame = now;
+            g.pendingEvents.push_back(ev);
+          }
+        }
+      }
+    } else if (dk.jogActive) {
+      // Release: re-anchor at the audible position and resume at the
+      // transport rate — winding up over jogBrakeSec, unless the page
+      // asked for a dead stop, which snaps.
+      dk.anchorPosSec = dk.posAt(now, dr);
+      dk.anchorFrame = now;
+      dk.jogActive = false;
+      bool dead = msg.getBool("deadStop", false);
+      if (!dead && dk.playing && dk.jogBrakeSec > 0.02 &&
+          std::fabs(dk.jogRateSm - dk.effRate()) > 0.01) {
+        dk.jogRamp = true;
+        dk.rampFromRate = dk.jogRateSm;
+      } else {
+        dk.jogRamp = false;
+      }
+      DeckEvent ev;
+      ev.deck = deck;
+      ev.kind = 1;
+      ev.posSec = dk.anchorPosSec;
+      ev.atFrame = now;
+      g.pendingEvents.push_back(ev);
+      std::fprintf(stderr,
+                   "[b2b-engine] jog deck=%d release dead=%d ramp=%d\n",
+                   deck, int(dead), int(dk.jogRamp));
+    }
     return 0;
   }
   if (t == "param") {
@@ -843,10 +926,17 @@ void reporterMain() {
         evs.swap(g_graph->pendingEvents);
       }
       for (const auto& e : evs) {
-        std::string s = "{\"t\":\"deck\",\"r\":\"ended\",\"deck\":";
-        s += std::to_string(e.deck);
-        s += ",\"pos\":" + fmtNum(e.posSec);
-        s += ",\"ctxTime\":" + std::to_string(nsAtFrame(e.atFrame)) + "}";
+        std::string s = "{\"t\":\"deck\",\"r\":\"";
+        if (e.kind == 2) {
+          s += "bend\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"k\":" + fmtNum(e.k) + "}";
+        } else {
+          s += e.kind == 1 ? "anchored" : "ended";
+          s += "\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"pos\":" + fmtNum(e.posSec);
+          s += ",\"ctxTime\":" + std::to_string(nsAtFrame(e.atFrame)) +
+               "}";
+        }
         enqueueLine(s);
       }
       didWork = true;
