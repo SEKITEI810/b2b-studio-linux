@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Jog/scratch test for b2b-engine on the null backend.
 
-Semantics under test (established from the page code):
+Semantics under test (page code + the deck worklet's platter model,
+worklets/dj-engine.js DeckProcessor.stepJog):
   - jog {active, scratch, hand}: hand is a signed rate in
     track-seconds per second; jogTouch sends hand:0 (record held).
-  - scratch: audible rate == hand. Position freezes when hand == 0,
-    follows the hand otherwise, and resumes at the transport rate on
-    release (anchored event emitted).
-  - non-scratch (bend): rate == transport rate * (1 + hand); a bend
-    event reports the coefficient.
+  - scratch: the platter rate chases hand (tau 3.5 ms * mass);
+    grabbing a spinning record brakes it to a stop over the brake
+    time; position freezes while the hand is still.
+  - The page STREAMS hand updates while dragging; if they stop for
+    > 50 ms the worklet decays hand toward 0 (dead-man's switch), so
+    this test re-sends the hand value while measuring, like the page.
+  - non-scratch (bend): jogBend chases clamp(hand*.08*touch, -.6, .6)
+    and the rate is transport * (1 + bend); bend events report the
+    smoothed coefficient k = jogBend.
+  - release: the platter settles back to the transport rate; a deck
+    `anchored` event fires at settle-out.
 """
 import json
 import math
@@ -29,6 +36,19 @@ RATE = 48000
 def last_pos(events, deck=0):
     ps = [p for p, _ in deck_pos(events, deck) if p is not None]
     return ps[-1] if ps else None
+
+
+def drain_streaming(proc, f, tap, seconds, msg):
+    """Drain while re-sending a jog message every ~90 ms, mimicking
+    the page's pointermove stream (keeps the hand value fresh)."""
+    events = []
+    left = seconds
+    while left > 0:
+        step = min(0.09, left)
+        drain(f, tap, step, events)
+        send(proc, msg)
+        left -= step
+    return events
 
 
 def main():
@@ -54,6 +74,8 @@ def main():
     patch_track(proc, 0, 7, left, right)
     send(proc, {"t": "route", "deckChannel": [0, 1, 2, 3],
                 "outChannels": 2, "phonesPair": 1, "mainsPair": 0})
+    send(proc, {"t": "param", "node": "strip0", "name": "fader",
+                "op": "value", "value": 1.0})
     send(proc, {"t": "transport", "deck": 0, "pos": 0.0, "rate": 1.0,
                 "playing": True})
     events = []
@@ -76,31 +98,29 @@ def main():
           abs(p_hold1 - p_hold0) < 0.05,
           f"{p_hold0} -> {p_hold1}")
 
-    # --- scratch forward at 2x ----------------------------------------
-    send(proc, {"t": "jog", "deck": 0, "active": True, "hand": 2.0})
-    events = []
-    drain(f, tap, 0.3, events)
+    # --- scratch forward at 2x (hand streamed, like the page) ---------
+    msg2 = {"t": "jog", "deck": 0, "active": True, "hand": 2.0}
+    send(proc, msg2)
+    events = drain_streaming(proc, f, tap, 0.3, msg2)
     p_s0 = last_pos(events)
     t0 = time.monotonic()
-    events = []
-    drain(f, tap, 0.5, events)
+    events = drain_streaming(proc, f, tap, 0.5, msg2)
     p_s1 = last_pos(events)
     wall = time.monotonic() - t0
     rate_meas = (p_s1 - p_s0) / wall if p_s0 is not None else 0
     check("scratch hand=2 -> position rate ~2x",
-          1.2 < rate_meas < 2.8, f"rate={rate_meas:.2f}")
+          1.5 < rate_meas < 2.5, f"rate={rate_meas:.2f}")
     now = time.monotonic()
     check("tap non-silent while scratching",
           tap.peak_between(now - 0.4, now) > 0.1,
           f"peak={tap.peak_between(now - 0.4, now):.3f}")
 
     # --- scratch backwards ---------------------------------------------
-    send(proc, {"t": "jog", "deck": 0, "active": True, "hand": -1.0})
-    events = []
-    drain(f, tap, 0.3, events)
+    msgb = {"t": "jog", "deck": 0, "active": True, "hand": -1.0}
+    send(proc, msgb)
+    events = drain_streaming(proc, f, tap, 0.3, msgb)
     p_b0 = last_pos(events)
-    events = []
-    drain(f, tap, 0.4, events)
+    events = drain_streaming(proc, f, tap, 0.4, msgb)
     p_b1 = last_pos(events)
     check("scratch hand=-1 -> position decreases",
           p_b0 is not None and p_b1 is not None and p_b1 < p_b0 - 0.15,
@@ -125,28 +145,27 @@ def main():
     check("after release position advances at ~1x",
           0.6 < rate_meas < 1.5, f"rate={rate_meas:.2f}")
 
-    # --- bend: non-scratch jog scales the rate, emits bend event -------
+    # --- bend: jogBend = hand*.08*touch = .5*.08*1.25 = .05 ------------
     send(proc, {"t": "jog", "deck": 0, "active": True, "scratch": False,
                 "hand": 0.0})
     events = []
     drain(f, tap, 0.25, events)
-    send(proc, {"t": "jog", "deck": 0, "active": True, "hand": 0.5})
-    events = []
-    drain(f, tap, 0.25, events)
+    msgbend = {"t": "jog", "deck": 0, "active": True, "hand": 0.5}
+    send(proc, msgbend)
+    events = drain_streaming(proc, f, tap, 0.3, msgbend)
     bends = [o for o in events
              if o.get("t") == "deck" and o.get("r") == "bend"]
-    check("bend event emitted with k=0.5",
-          any(abs(o.get("k", 0) - 0.5) < 1e-9 for o in bends),
+    check("bend event emitted with k~0.05 (hand*.08*touch)",
+          any(0.03 < o.get("k", 0) < 0.07 for o in bends),
           f"{bends[:2]}")
     p_n0 = last_pos(events)
     t0 = time.monotonic()
-    events = []
-    drain(f, tap, 0.5, events)
+    events = drain_streaming(proc, f, tap, 0.5, msgbend)
     p_n1 = last_pos(events)
     wall = time.monotonic() - t0
     rate_meas = (p_n1 - p_n0) / wall if p_n0 is not None else 0
-    check("bend hand=0.5 -> position rate ~1.5x",
-          1.05 < rate_meas < 1.95, f"rate={rate_meas:.2f}")
+    check("bend hand=0.5 -> position rate ~1.05x",
+          1.01 < rate_meas < 1.12, f"rate={rate_meas:.2f}")
     send(proc, {"t": "jog", "deck": 0, "active": False, "scratch": False})
 
     send(proc, {"t": "quit"})

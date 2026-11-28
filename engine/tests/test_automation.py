@@ -94,6 +94,8 @@ def main():
                                  for i in range(frames)])
     e.send({"t": "patch", "deck": 0, "tid": 1, "off": 0, "frames": frames,
             "channels": 2}, payload)
+    e.send({"t": "param", "node": "strip0", "name": "fader",
+            "op": "value", "value": 1.0})
     e.send({"t": "transport", "deck": 0, "pos": 0, "rate": 1, "playing": True})
     t0 = time.time()
     e.pump(2.5)

@@ -148,6 +148,12 @@ def main():
     patch_track(proc, 0, 7, left, right)
     send(proc, {"t": "route", "deckChannel": [0, 1, 2, 3],
                 "outChannels": 2, "phonesPair": 1, "mainsPair": 0})
+    # The audio path runs through the channel strips; their fader
+    # params default to 0 (worklet descriptor), so open them like the
+    # page does when it syncs its mixer state.
+    for e in (0, 1):
+        send(proc, {"t": "param", "node": f"strip{e}", "name": "fader",
+                    "op": "value", "value": 1.0})
     send(proc, {"t": "transport", "deck": 0, "pos": 0.0, "rate": 1.0,
                 "playing": True})
 

@@ -99,7 +99,8 @@ def main():
     check("hello.rate == 48000", hello.get("rate") == 48000)
     check("hello.channels == 2", hello.get("channels") == 2)
     check("hello.mode == shared", hello.get("mode") == "shared")
-    check("hello has no bulk_port", not hello.get("bulk_port"))
+    check("hello advertises bulk_port",
+          isinstance(hello.get("bulk_port"), int) and hello["bulk_port"] > 0)
     check("hello.voice is false", hello.get("voice") is False)
 
     # --- pos cadence + tap framing over ~0.6 s ------------------------------
