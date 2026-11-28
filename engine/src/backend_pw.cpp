@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,6 +59,10 @@ struct PwData {
   std::vector<SinkInfo> sinks;
   bool synced = false;
   bool streamError = false;
+  std::atomic<bool> wantReconnect{false};
+  std::atomic<bool> stopping{false};
+  std::atomic<bool> recovering{false};
+  std::atomic<int> cycleFrames{0};  // frames per process cycle (quantum)
   std::atomic<int> streamState{PW_STREAM_STATE_UNCONNECTED};
   FrameRing* ring = nullptr;
   std::atomic<int64_t>* frameCounter = nullptr;
@@ -143,6 +148,7 @@ void streamProcess(void* data) {
   }
   const int stride = d->channels * int(sizeof(float));
   uint32_t n = sd->maxsize / uint32_t(stride);
+  d->cycleFrames.store(int(n), std::memory_order_relaxed);
   if (buf->requested > 0 && buf->requested < n) n = uint32_t(buf->requested);
   d->ring->read(static_cast<float*>(sd->data), int(n));
   sd->chunk->offset = 0;
@@ -160,10 +166,23 @@ void streamStateChanged(void* data, pw_stream_state old,
                "[b2b-engine] pipewire: stream state %d -> %d (node %u)\n",
                int(old), int(state),
                d->stream ? pw_stream_get_node_id(d->stream) : PW_ID_ANY);
-  if (state == PW_STREAM_STATE_ERROR) {
+  if (state == PW_STREAM_STATE_ERROR && !d->stopping.load() &&
+      !d->recovering.load()) {
     d->streamError = true;
+    d->wantReconnect.store(true, std::memory_order_relaxed);
     std::fprintf(stderr, "[b2b-engine] pipewire: stream error: %s\n",
                  error ? error : "?");
+  }
+  // A stream that falls back to UNCONNECTED after having been linked
+  // (device removed, session manager restart) gets the same recovery
+  // treatment: silence is the only alternative.
+  if (state == PW_STREAM_STATE_UNCONNECTED && !d->stopping.load() &&
+      !d->recovering.load() &&
+      (old == PW_STREAM_STATE_PAUSED || old == PW_STREAM_STATE_STREAMING)) {
+    d->wantReconnect.store(true, std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[b2b-engine] pipewire: stream unlinked after being "
+                 "live; scheduling recovery\n");
   }
 }
 
@@ -300,12 +319,30 @@ class PipeWireBackend : public AudioBackend {
   bool start(FrameRing* ring) override {
     d_.ring = ring;
     d_.channels = ring->channels();
+    if (!connectStream()) return false;
+    stopRecovery_ = false;
+    recovery_ = std::thread([this] { recoveryMain(); });
+    return true;
+  }
+
+  // Create + connect the playback stream (also used by recovery).
+  // Caller must NOT hold the thread-loop lock.
+  bool connectStream() {
     pw_thread_loop_lock(d_.loop);
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE, "Music", PW_KEY_APP_NAME, "b2b-engine",
         PW_KEY_NODE_NAME, "b2b-engine", PW_KEY_NODE_DESCRIPTION,
         "B2B Studio engine", nullptr);
+    // Ask the session manager for a low quantum (128 frames ~= 2.7 ms
+    // at 48 kHz): PipeWire honours node.latency as the stream's
+    // requested graph quantum when the device allows it. The actual
+    // cycle size is measured in streamProcess and reported via
+    // latencyMs()/the state log — never just assumed.
+    pw_properties_set(props, PW_KEY_NODE_LATENCY, "128/48000");
+  // Ask the graph to run at our quantum (honoured when this stream
+  // drives or constrains the graph; ignored harmlessly otherwise).
+  pw_properties_set(props, "node.force-quantum", "128");
     if (!targetSerial_.empty())
       pw_properties_set(props, PW_KEY_TARGET_OBJECT, targetSerial_.c_str());
     d_.stream = pw_stream_new_simple(pw_thread_loop_get_loop(d_.loop),
@@ -334,6 +371,13 @@ class PipeWireBackend : public AudioBackend {
         pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
                         PW_STREAM_FLAG_RT_PROCESS),
         params, 1);
+    if (rc >= 0) {
+      // Ask for activation ourselves too: after a session-manager
+      // restart a freshly linked stream can sit PAUSED waiting for
+      // the manager to start it; set_active is idempotent and the
+      // manager still owns routing.
+      pw_stream_set_active(d_.stream, true);
+    }
     pw_thread_loop_unlock(d_.loop);
     if (rc < 0) {
       std::fprintf(stderr, "[b2b-engine] pipewire: connect failed %d\n", rc);
@@ -342,7 +386,98 @@ class PipeWireBackend : public AudioBackend {
     return true;
   }
 
+  // Never-silent recovery: when the stream errors out (device
+  // unplugged, session manager restart), tear it down and reconnect —
+  // re-resolving the target by name, since a re-plugged device comes
+  // back with a new object serial. The frame clock is ours and keeps
+  // its value; the graph and deck state survive untouched.
+  void recoveryMain() {
+    int backoffMs = 500;
+    // Wedge detection: a stream that was STREAMING and then sits
+    // PAUSED with a frozen frame counter (session manager died and
+    // the stream was parked, target vanished without an unlink
+    // event, ...) never recovers by itself — recreate it. The stall
+    // threshold backs off so a long session-manager outage does not
+    // spin the recreation.
+    int64_t lastFrame = frame_.load();
+    auto lastAdvance = std::chrono::steady_clock::now();
+    auto lastWedge = lastAdvance;
+    bool hasStreamed = false;
+    int wedgeMs = 2000;
+    while (!stopRecovery_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      if (stopRecovery_) break;
+      int64_t cur = frame_.load();
+      auto now = std::chrono::steady_clock::now();
+      if (cur != lastFrame) {
+        lastFrame = cur;
+        lastAdvance = now;
+        wedgeMs = 2000;
+      }
+      int st = d_.streamState.load();
+      if (st == PW_STREAM_STATE_STREAMING) hasStreamed = true;
+      if (hasStreamed && st == PW_STREAM_STATE_PAUSED &&
+          now - lastAdvance > std::chrono::milliseconds(wedgeMs) &&
+          now - lastWedge > std::chrono::milliseconds(wedgeMs)) {
+        lastWedge = now;
+        wedgeMs = std::min(wedgeMs * 2, 30000);
+        std::fprintf(stderr,
+                     "[b2b-engine] pipewire: stream parked with no "
+                     "frames for %d ms; scheduling recovery\n",
+                     wedgeMs / 2);
+        d_.wantReconnect.store(true);
+      }
+      if (!d_.wantReconnect.load()) continue;
+      d_.wantReconnect.store(false);
+      std::fprintf(stderr,
+                   "[b2b-engine] pipewire: recovering stream (device "
+                   "loss?) — reconnecting\n");
+      d_.recovering.store(true);
+      pw_thread_loop_lock(d_.loop);
+      if (d_.stream) {
+        pw_stream_destroy(d_.stream);
+        d_.stream = nullptr;
+      }
+      pw_thread_loop_unlock(d_.loop);
+      // Re-resolve the target: newest registry entry matching the
+      // opened name (or the default sink name) wins.
+      const SinkInfo* target = nullptr;
+      for (const auto& sk : d_.sinks)
+        if (sk.description == openedName_ || sk.name == openedName_)
+          target = &sk;
+      if (!target && !d_.defaultSinkName.empty())
+        for (const auto& sk : d_.sinks)
+          if (sk.name == d_.defaultSinkName) target = &sk;
+      if (target) {
+        targetSerial_ = target->serial;
+        openedName_ = target->description;
+      }
+      d_.streamError = false;
+      bool okc = connectStream();
+      d_.recovering.store(false);
+      if (okc) {
+        std::fprintf(stderr,
+                     "[b2b-engine] pipewire: stream recovered, target "
+                     "\"%s\" serial=%s\n",
+                     openedName_.c_str(),
+                     targetSerial_.empty() ? "<unpinned>"
+                                           : targetSerial_.c_str());
+        backoffMs = 500;
+      } else {
+        std::fprintf(stderr,
+                     "[b2b-engine] pipewire: reconnect failed; will "
+                     "retry\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));
+        backoffMs = std::min(backoffMs * 2, 5000);
+        d_.wantReconnect.store(true);
+      }
+    }
+  }
+
   void stop() override {
+    d_.stopping.store(true);
+    stopRecovery_ = true;
+    if (recovery_.joinable()) recovery_.join();
     if (!d_.loop) return;
     pw_thread_loop_lock(d_.loop);
     if (d_.stream) {
@@ -391,7 +526,16 @@ class PipeWireBackend : public AudioBackend {
            !d_.streamError;
   }
   bool hadError() const override { return d_.streamError; }
-  double latencyMs() const override { return 10.0; }
+  // Measured, not nominal: one process cycle (the negotiated graph
+  // quantum) at the stream rate. Falls back to the render block until
+  // the first cycle has run.
+  double latencyMs() const override {
+    int q = d_.cycleFrames.load(std::memory_order_relaxed);
+    return (q > 0 ? q : 480) * 1000.0 / 48000.0;
+  }
+  int quantumFrames() const {
+    return d_.cycleFrames.load(std::memory_order_relaxed);
+  }
   bool streamError() const { return d_.streamError; }
 
  private:
@@ -402,6 +546,8 @@ class PipeWireBackend : public AudioBackend {
 
   EngineConfig cfg_;
   PwData d_;
+  std::thread recovery_;
+  bool stopRecovery_ = false;
   std::string openedName_ = "PipeWire default";
   std::string targetSerial_;
   std::atomic<int64_t> frame_{0};

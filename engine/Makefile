@@ -26,11 +26,21 @@ ifneq ($(ALSA_LIBS),)
 CXXFLAGS += -DHAVE_ALSA $(ALSA_CFLAGS)
 endif
 
+# WebRTC audio processing is likewise optional: with
+# libwebrtc-audio-processing-dev present the mic path uses the WebRTC
+# APM (AEC + noise suppression); without it a built-in NLMS AEC is
+# used instead (src/aec.hpp).
+WEBRTC_CFLAGS := $(shell $(PKG_CONFIG) --cflags webrtc-audio-processing 2>/dev/null)
+WEBRTC_LIBS := $(shell $(PKG_CONFIG) --libs webrtc-audio-processing 2>/dev/null)
+ifneq ($(WEBRTC_LIBS),)
+CXXFLAGS += -DHAVE_WEBRTC_APM $(WEBRTC_CFLAGS)
+endif
+
 SRCS := src/main.cpp src/backend_null.cpp src/backend_alsa.cpp src/backend_pw.cpp
-HDRS := src/json.hpp src/backend.hpp src/graph.hpp src/mic.hpp
+HDRS := src/json.hpp src/backend.hpp src/graph.hpp src/mic.hpp src/dsp.hpp src/aec.hpp
 
 b2b-engine: $(SRCS) $(HDRS)
-	$(CXX) $(CXXFLAGS) -o $@ $(SRCS) $(ALSA_LIBS) $(PW_LIBS)
+	$(CXX) $(CXXFLAGS) -o $@ $(SRCS) $(ALSA_LIBS) $(PW_LIBS) $(WEBRTC_LIBS)
 
 .PHONY: clean test
 clean:
@@ -41,3 +51,7 @@ test: b2b-engine
 	python3 tests/test_graph.py ./b2b-engine
 	python3 tests/test_automation.py ./b2b-engine
 	python3 tests/test_jog.py ./b2b-engine
+	python3 tests/test_fx.py ./b2b-engine
+	python3 tests/test_mt.py ./b2b-engine
+	python3 tests/test_bulk.py ./b2b-engine
+	python3 tests/test_resample.py ./b2b-engine

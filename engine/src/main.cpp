@@ -1,19 +1,17 @@
 // b2b-engine (Linux, protocol-compatible reimplementation) — full build.
-// Implements spec milestones M1-M9 (shared mode) per
-// ../engine-spec/ENGINE_PROTOCOL_SPEC.md:
-//   M1 hello/args/quit, M2 time, M3 pos, M4 real device backend
-//   (PipeWire -> ALSA -> null fallback chain), M5 real tap,
-//   M6 route/param/mute minimum graph, M7 deck playback
-//   (alloc/patch/transport/loop/gain), M8 meters/limiter/master,
-//   M9 mic capture without AEC. See README.md for the honest list of
-//   what is stubbed (worklet FX semantics, studio master tempo, jog
-//   physics, bulk TCP, MP3 `load`).
+// Implements the spec milestones per ../engine-spec/ENGINE_PROTOCOL_
+// SPEC.md, including the worklet DSP ports (strips/iso/limiter/send &
+// beat FX in dsp.hpp), the deck worklet's jog platter model and WSOLA
+// master tempo, bulk TCP patch lane, and mic AEC (WebRTC APM when
+// built with it, NLMS fallback). See README.md for the honest
+// deviation / remainder list.
 //
 // stdout is protocol-only. All logging goes to stderr (the shell relays
 // it with an [engine] prefix).
 
 #include <atomic>
 #include <cerrno>
+#include <fcntl.h>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -26,9 +24,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
+#include "aec.hpp"
 #include "backend.hpp"
 #include "graph.hpp"
 #include "json.hpp"
@@ -50,6 +53,7 @@ std::unique_ptr<Graph> g_graph;
 FrameRing g_deviceRing;  // graph -> device (backend channels)
 FrameRing g_tapRing;     // graph -> tap scheduler (4 ch)
 int64_t g_startNs = 0;   // monoNs() at engine start == frame 0
+std::atomic<int> g_bulkPort{0};  // bulk TCP port (0 = no bulk lane)
 std::atomic<int64_t> g_producedFrame{0};
 std::atomic<int64_t> g_reporterBeat{0};
 // Graph-mutex owner tracking (watchdog diagnostics): every acquisition
@@ -115,6 +119,10 @@ void enqueueOut(std::string bytes, bool droppable = false) {
 void enqueueLine(const std::string& jsonLine) { enqueueOut(jsonLine + "\n"); }
 
 void writerMain() {
+  // Non-blocking stdout: a stalled reader must not be able to wedge
+  // the writer (and with it, engine shutdown) on a full pipe.
+  int fl = ::fcntl(STDOUT_FILENO, F_GETFL, 0);
+  if (fl >= 0) ::fcntl(STDOUT_FILENO, F_SETFL, fl | O_NONBLOCK);
   while (true) {
     OutItem item;
     {
@@ -133,6 +141,19 @@ void writerMain() {
       ssize_t n = ::write(STDOUT_FILENO, p, left);
       if (n < 0) {
         if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          // The reader stalled (full pipe). Never wedge shutdown on
+          // it: once the queue is marked done, abandon the item and
+          // let the writer exit; otherwise back off briefly.
+          bool done;
+          {
+            std::lock_guard<std::mutex> lk(g_outMutex);
+            done = g_outDone;
+          }
+          if (done) return;
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          continue;
+        }
         requestShutdown();
         return;
       }
@@ -162,10 +183,11 @@ std::string helloJson() {
     s += ",\"default_period_frames\":" + std::to_string(g_backend->blockFrames());
     s += ",\"queue_frames\":" + std::to_string(g_backend->blockFrames() * 2);
   }
-  // No bulk_port: the shell then routes all patch data over stdin (5).
+  int bulk = g_bulkPort.load();
+  if (bulk > 0) s += ",\"bulk_port\":" + std::to_string(bulk);
   // No voice/micin: the page keeps its browser voice path (4.1).
   s += ",\"voice\":false,\"micin\":false";
-  s += ",\"version\":\"0.2.0-full\"}";
+  s += ",\"version\":\"0.3.0-full\"}";
   return s;
 }
 
@@ -177,23 +199,35 @@ void sendTimeReply(int64_t id) {
   enqueueLine(s);
 }
 
+double g_lastBendK[4] = {0, 0, 0, 0};
+
 void sendPos(int64_t frame) {
   std::string decks = "[";
   bool first = true;
+  std::string bendEvents;
   {
     GLock lk("sendPos");
     for (int d = 0; d < 4; ++d) {
       Deck& dk = g_graph->decks[d];
+      // Bend coefficient reporting: emit when the smoothed jogBend
+      // moves materially (grab, drag, release decay all included).
+      if (std::fabs(dk.jogBend - g_lastBendK[d]) > .002) {
+        g_lastBendK[d] = dk.jogBend;
+        bendEvents += "{\"t\":\"deck\",\"r\":\"bend\",\"deck\":" +
+                      std::to_string(d) +
+                      ",\"k\":" + fmtNum(dk.jogBend) + "}\n";
+      }
       if (!dk.hasBuffer && !dk.playing) continue;
       if (!first) decks += ",";
       first = false;
       decks += "{\"deck\":" + std::to_string(d);
-      decks += ",\"pos\":" + fmtNum(dk.posAt(frame, double(devRate())));
+      decks += ",\"pos\":" + fmtNum(dk.reportPos(frame, double(devRate())));
       decks += ",\"playing\":";
       decks += dk.playing ? "true" : "false";
       decks += "}";
     }
   }
+  if (!bendEvents.empty()) enqueueLine(bendEvents.substr(0, bendEvents.size() - 1));
   decks += "]";
   std::string s = "{\"t\":\"pos\",\"frame\":" + std::to_string(frame);
   s += ",\"host_ns\":" + std::to_string(nsAtFrame(frame));
@@ -253,11 +287,13 @@ void micThreadMain(int wantRate) {
   std::string up = "{\"t\":\"micup\",\"device\":\"ALSA capture\"";
   up += ",\"rate\":" + std::to_string(rate) + ",\"channels\":1}";
   enqueueLine(up);
-  std::fprintf(stderr, "[b2b-engine] mic open rate=%d\n", rate);
+  Aec aec;
+  std::fprintf(stderr, "[b2b-engine] mic open rate=%d aec=%s\n", rate,
+               aec.stats().apm ? "webrtc-apm" : "nlms");
   float buf[480];
   int filled = 0;
   int64_t lastStat = monoNs();
-  double sumSq = 0;
+  double sumSq = 0, sumSqOut = 0;
   int64_t sumN = 0;
   while (g_mic.run.load()) {
     int n = mic.readSome(buf + filled, 480 - filled);
@@ -275,21 +311,48 @@ void micThreadMain(int wantRate) {
     for (int i = 0; i < 480; ++i) sumSq += double(buf[i]) * buf[i];
     sumN += 480;
     g_mic.framesIn.fetch_add(480);
-    sendMicBlock(buf, 480, rate);
+    // Echo reference: the programme bus ~30 ms behind the playhead
+    // (the tap ring carries it as channels 0/1). Both AEC
+    // implementations absorb the residual alignment error.
+    float ref[480] = {0};
+    {
+      float tapBlk[480 * 4];
+      int64_t refFrame = curFrame() - 1440;
+      if (refFrame >= 0 && g_tapRing.peek(refFrame, tapBlk, 480)) {
+        for (int i = 0; i < 480; ++i)
+          ref[i] = (tapBlk[i * 4] + tapBlk[i * 4 + 1]) * 0.5f;
+      }
+    }
+    float out[480];
+    if (rate == 48000) {
+      aec.processFrame(buf, ref, out);
+    } else {
+      // APM/NLMS are 48 kHz designs; other rates pass through.
+      std::memcpy(out, buf, sizeof(out));
+    }
+    for (int i = 0; i < 480; ++i) sumSqOut += double(out[i]) * out[i];
+    sendMicBlock(out, 480, rate);
     int64_t now = monoNs();
     if (now - lastStat > 1000000000LL) {
       lastStat = now;
       double rms = sumN ? std::sqrt(sumSq / double(sumN)) : 0;
       double db = rms > 1e-9 ? 20 * std::log10(rms) : -120;
+      double rmsO = sumN ? std::sqrt(sumSqOut / double(sumN)) : 0;
+      double dbO = rmsO > 1e-9 ? 20 * std::log10(rmsO) : -120;
       sumSq = 0;
+      sumSqOut = 0;
       sumN = 0;
+      AecStats st = aec.stats();
       int64_t fi = g_mic.framesIn.load();
       std::string s = "{\"t\":\"micstat\"";
       s += ",\"frames_in\":" + std::to_string(fi);
       s += ",\"frames_out\":" + std::to_string(fi);
       s += ",\"raw_db\":" + fmtNum(db);
-      s += ",\"out_db\":" + fmtNum(db);
-      s += ",\"erl\":0,\"erle\":0,\"delay\":0,\"residual\":0";
+      s += ",\"out_db\":" + fmtNum(dbO);
+      s += ",\"erl\":" + fmtNum(st.erl);
+      s += ",\"erle\":" + fmtNum(st.erle);
+      s += ",\"delay\":" + fmtNum(st.delayMs);
+      s += ",\"residual\":" + fmtNum(st.residual);
       s += ",\"ref_dropped\":0,\"mic_dropped\":0,\"voices_under\":0}";
       enqueueLine(s);
     }
@@ -451,6 +514,7 @@ void applyPayload(Pending& p) {
       std::memcpy(&b.ch[1][size_t(p.off)], src, size_t(p.frames) * 4);
       b.channels = 2;
     }
+    if (needFrames > b.patchedEnd) b.patchedEnd = needFrames;
     dk.activeId = p.tid;
     dk.hasBuffer = true;
     g_patchCount.fetch_add(1);
@@ -565,7 +629,11 @@ size_t handleLine(const std::string& line) {
     dk.hasBuffer = false;
     dk.playing = false;
     dk.jogActive = false;
-    dk.jogRamp = false;
+    dk.settling = false;
+    dk.rampLinear = false;
+    dk.touchBrakeActive = false;
+    dk.mtEngaged = false;
+    dk.studioSent = false;
     return 0;
   }
   if (t == "load" && deckOk) {
@@ -602,20 +670,49 @@ size_t handleLine(const std::string& line) {
     double atNs = msg.getNum("at_ns", 0);
     int64_t fe = atNs > 0 ? frameAt(int64_t(atNs)) : now;
     if (fe < 0) fe = 0;
+    double dr = double(devRate());
     const Json* posV = msg.find("pos");
-    double newPos = posV ? posV->num : dk.posAt(fe, double(devRate()));
+    double newPos = posV ? posV->num : dk.reportPos(fe, dr);
+    bool wasPlaying = dk.playing;
     if (msg.find("rate")) dk.rateMul = msg.getNum("rate", dk.rateMul);
     if (msg.find("playing")) dk.playing = msg.getBool("playing", dk.playing);
+    // Worklet transport ramps: with `ramp` set and a long brake, a
+    // play/pause transition winds up / brakes quadratically over
+    // jogBrakeSec via the platter model instead of snapping.
+    bool ramped = false;
+    if (msg.getBool("ramp", false) && dk.jogBrakeSec > .1 &&
+        dk.hasBuffer && wasPlaying != dk.playing && !dk.jogActive) {
+      if (!dk.playing) {  // brake to a stop from the audible rate
+        dk.freePos = dk.reportPos(fe, dr);
+        if (!dk.jogOwned()) dk.jogOmega = dk.effRate();
+        dk.rampFrom = dk.jogOmega;
+      } else {  // wind up from a standstill at the target position
+        dk.freePos = newPos;
+        dk.jogOmega = 0;
+        dk.rampFrom = 0;
+      }
+      dk.rampT = 0;
+      dk.rampLinear = true;
+      dk.settling = true;
+      ramped = true;
+    }
     dk.anchorFrame = fe;
     dk.anchorPosSec = newPos;
-    dk.jogRamp = false;
-    if (msg.find("releaseJog") && msg.getBool("releaseJog", false))
+    if (msg.getBool("releaseJog", false)) {
       dk.jogActive = false;
+      dk.settling = false;
+      dk.rampLinear = false;
+      dk.touchBrakeActive = false;
+      dk.jogBend = 0;
+      dk.jogOmega = dk.playing ? dk.effRate() : 0;
+      dk.freePos = newPos;
+    }
     if (dk.playing) dk.endedSent = false;
     std::fprintf(stderr,
                  "[b2b-engine] transport deck=%d pos=%.3f rate=%g "
-                 "playing=%d at_frame=%lld\n",
-                 deck, newPos, dk.rateMul, int(dk.playing), (long long)fe);
+                 "playing=%d at_frame=%lld ramp=%d\n",
+                 deck, newPos, dk.rateMul, int(dk.playing), (long long)fe,
+                 int(ramped));
     return 0;
   }
   if (t == "loop" && deckOk) {
@@ -639,9 +736,8 @@ size_t handleLine(const std::string& line) {
     return 0;
   }
   if (t == "mt" && deckOk) {
-    // Master tempo (key lock) needs a time-stretcher; the flag is
-    // stored and the deck keeps playing at the transport rate with
-    // pitch coupled (documented stub).
+    // Master tempo: rendered by the WSOLA studio path in the graph
+    // (engagement hysteresis mirrors the deck worklet).
     g.decks[deck].mtOn = msg.getBool("on", false);
     return 0;
   }
@@ -651,15 +747,17 @@ size_t handleLine(const std::string& line) {
   }
   if (t == "jogfeel" && deckOk) {
     Deck& dk = g.decks[deck];
+    // Worklet validation: mass in (0.05, 20), touch in (0, 20),
+    // brake in [0, 60).
     if (msg.find("mass"))
-      dk.jogMass = std::max(0.05, std::min(10.0,
-                                           msg.getNum("mass", dk.jogMass)));
+      dk.jogMass = std::max(0.051, std::min(19.9,
+                                            msg.getNum("mass", dk.jogMass)));
     if (msg.find("touch"))
       dk.jogTouchP = std::max(
-          0.05, std::min(10.0, msg.getNum("touch", dk.jogTouchP)));
+          0.001, std::min(19.9, msg.getNum("touch", dk.jogTouchP)));
     if (msg.find("brake"))
       dk.jogBrakeSec = std::max(
-          0.0, std::min(10.0, msg.getNum("brake", dk.jogBrakeSec)));
+          0.0, std::min(59.9, msg.getNum("brake", dk.jogBrakeSec)));
     return 0;
   }
   if (t == "jogmode" && deckOk) {
@@ -673,62 +771,51 @@ size_t handleLine(const std::string& line) {
     bool active = msg.getBool("active", dk.jogActive);
     int64_t now = curFrame();
     double dr = double(devRate());
+    auto readHand = [&] {
+      double h = msg.getNum("hand", dk.jogHand);
+      dk.jogHand = std::max(-64.0, std::min(64.0, h));
+      dk.jogHandAge = 0;
+    };
     if (active && !dk.jogActive) {
-      // Grab: snapshot the audible position into the anchor; start
-      // the smoothed rate from the current rate so the mass term
-      // brakes the record naturally toward the hand.
-      dk.anchorPosSec = dk.posAt(now, dr);
-      dk.anchorFrame = now;
-      dk.jogRamp = false;
+      // Grab (worklet): freePos takes over from the audible position,
+      // the platter keeps its current rate; touching a spinning record
+      // with a still hand starts the touch-brake.
+      dk.freePos = dk.reportPos(now, dr);
+      dk.jogOmega = dk.playing ? dk.effRate() : 0.0;
+      dk.settling = false;
+      dk.rampLinear = false;
       dk.jogActive = true;
-      dk.jogRateSm = dk.playing ? dk.effRate() : 0.0;
       if (msg.find("scratch"))
         dk.jogScratch = msg.getBool("scratch", false);
-      if (msg.find("hand")) dk.jogHand = msg.getNum("hand", 0);
+      if (msg.find("hand")) readHand();
+      if (dk.jogScratch && dk.jogOmega != 0) {
+        dk.tbFrom = dk.jogOmega;
+        dk.tbT = 0;
+        dk.tbLen = std::max(.02, dk.jogBrakeSec);
+        dk.touchBrakeActive = true;
+      }
       std::fprintf(stderr, "[b2b-engine] jog deck=%d grab scratch=%d\n",
                    deck, int(dk.jogScratch));
     } else if (active) {
       if (msg.find("scratch"))
         dk.jogScratch = msg.getBool("scratch", dk.jogScratch);
-      if (msg.find("hand")) {
-        double h = msg.getNum("hand", dk.jogHand);
-        if (h != dk.jogHand) {
-          dk.jogHand = h;
-          if (!dk.jogScratch) {  // pitch bend: report the coefficient
-            DeckEvent ev;
-            ev.deck = deck;
-            ev.kind = 2;
-            ev.k = h;
-            ev.posSec = dk.posAt(now, dr);
-            ev.atFrame = now;
-            g.pendingEvents.push_back(ev);
-          }
-        }
-      }
+      if (msg.find("hand")) readHand();
     } else if (dk.jogActive) {
-      // Release: re-anchor at the audible position and resume at the
-      // transport rate — winding up over jogBrakeSec, unless the page
-      // asked for a dead stop, which snaps.
-      dk.anchorPosSec = dk.posAt(now, dr);
-      dk.anchorFrame = now;
+      // Release: the platter settles back to the transport rate in
+      // the renderer (anchored event fires at settle-out); deadStop
+      // snaps hand/bend/omega immediately.
       dk.jogActive = false;
+      dk.settling = true;
+      dk.touchBrakeActive = false;
       bool dead = msg.getBool("deadStop", false);
-      if (!dead && dk.playing && dk.jogBrakeSec > 0.02 &&
-          std::fabs(dk.jogRateSm - dk.effRate()) > 0.01) {
-        dk.jogRamp = true;
-        dk.rampFromRate = dk.jogRateSm;
-      } else {
-        dk.jogRamp = false;
+      if (dead) {
+        dk.jogHand = 0;
+        dk.jogBend = 0;
+        dk.jogOmega = dk.playing ? dk.effRate() : 0.0;
       }
-      DeckEvent ev;
-      ev.deck = deck;
-      ev.kind = 1;
-      ev.posSec = dk.anchorPosSec;
-      ev.atFrame = now;
-      g.pendingEvents.push_back(ev);
       std::fprintf(stderr,
-                   "[b2b-engine] jog deck=%d release dead=%d ramp=%d\n",
-                   deck, int(dead), int(dk.jogRamp));
+                   "[b2b-engine] jog deck=%d release dead=%d\n",
+                   deck, int(dead));
     }
     return 0;
   }
@@ -749,9 +836,12 @@ size_t handleLine(const std::string& line) {
       else if (op == "cancel") a.addCancel(atFrame, double(devRate()));
       else if (op == "value") a.setValueNow(value, curFrame());
     } else if (!node.empty() && !name.empty()) {
-      // Worklet-internal param (law, fx/iso/strip coefficients, ...):
-      // tracked for state, no direct audio effect in this build.
-      if (op == "set" || op == "value")
+      // Worklet param (strip/fx/iso/send/limiter coefficients):
+      // consumed by the DSP units in the graph (dsp.hpp). k-rate
+      // params take the value directly; ramp/target ops land on the
+      // target value (the units smooth internally where the worklet
+      // does).
+      if (op == "set" || op == "value" || op == "ramp" || op == "target")
         g.miscParams[node + "." + name] = value;
     }
     return 0;
@@ -767,6 +857,8 @@ size_t handleLine(const std::string& line) {
     if (msg.find("phonesPair")) g.phonesPair = int(msg.getNum("phonesPair", 1));
     if (msg.find("mainsPair")) g.mainsPair = int(msg.getNum("mainsPair", 0));
     if (msg.find("pedals")) g.pedals = msg.getBool("pedals", false);
+    if (msg.find("voicesMain")) g.voicesMain = msg.getBool("voicesMain", false);
+    if (msg.find("voicesBoth")) g.voicesBoth = msg.getBool("voicesBoth", false);
     std::fprintf(stderr,
                  "[b2b-engine] route outCh=%d mainsPair=%d phonesPair=%d\n",
                  g.outChannels, g.mainsPair, g.phonesPair);
@@ -778,7 +870,11 @@ size_t handleLine(const std::string& line) {
     return 0;
   }
   if (t == "grid") {
-    return 0;  // beat grid for FX; no FX graph in this build
+    double atNs = msg.getNum("at_ns", 0);
+    g.gridPhase = msg.getNum("phase", 0);
+    g.gridBps = msg.getNum("bps", 0);
+    g.gridFrame = atNs > 0 ? frameAt(int64_t(atNs)) : curFrame();
+    return 0;
   }
   // Unknown t values are ignored by design (spec 2.4).
   return 0;
@@ -823,6 +919,114 @@ void readerMain() {
   requestShutdown();
 }
 
+
+// ------------------------------------------------------------- bulk TCP
+// Spec 5: when hello carries bulk_port, the shell connects here and
+// sends ONLY patch messages (same framing as stdio: JSON header line
+// + raw planar PCM). The listener must keep accepting for the whole
+// session — while bulk_port is advertised, the shell never falls back
+// to stdin for patches.
+void bulkConnMain(int fd) {
+  std::string buf;
+  Pending p;
+  size_t payloadLeft = 0;
+  char chunk[65536];
+  while (!g_shutdown.load()) {
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    buf.append(chunk, size_t(n));
+    size_t consumed = 0;
+    while (true) {
+      if (payloadLeft > 0) {
+        size_t avail = buf.size() - consumed;
+        size_t take = avail < payloadLeft ? avail : payloadLeft;
+        p.buf.append(buf.data() + consumed, take);
+        consumed += take;
+        payloadLeft -= take;
+        if (payloadLeft > 0) break;
+        applyPayload(p);
+        p.kind = 0;
+        p.buf.clear();
+        continue;
+      }
+      size_t nl = buf.find('\n', consumed);
+      if (nl == std::string::npos) break;
+      std::string line = buf.substr(consumed, nl - consumed);
+      consumed = nl + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty()) continue;
+      Json msg;
+      JsonParser jp(line);
+      if (!jp.parse(msg) || msg.type != Json::Obj) continue;
+      if (msg.getStr("t") != "patch") continue;  // patch only, by spec
+      double frames = msg.getNum("frames", 0);
+      double channels = msg.getNum("channels", 1);
+      if (frames < 0) frames = 0;
+      if (frames > 48000.0 * 600) frames = 48000.0 * 600;
+      if (channels < 1) channels = 1;
+      if (channels > 2) channels = 2;
+      p.kind = 1;
+      p.deck = int(msg.getNum("deck", 0));
+      p.tid = int(msg.getNum("tid", 0));
+      p.off = int64_t(msg.getNum("off", 0));
+      p.frames = int(frames);
+      p.channels = int(channels);
+      p.buf.clear();
+      p.need = size_t(frames) * 4 * size_t(channels);
+      payloadLeft = p.need;
+      if (payloadLeft == 0) { applyPayload(p); p.kind = 0; }
+    }
+    buf.erase(0, consumed);
+  }
+  ::close(fd);
+  std::fprintf(stderr, "[b2b-engine] bulk: connection closed\n");
+}
+
+void bulkAcceptMain(int listenFd) {
+  while (!g_shutdown.load()) {
+    int fd = ::accept(listenFd, nullptr, nullptr);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    std::fprintf(stderr, "[b2b-engine] bulk: shell connected\n");
+    std::thread(bulkConnMain, fd).detach();
+  }
+  ::close(listenFd);
+}
+
+// Bind 127.0.0.1:0 and return the port (0 = unavailable; hello then
+// omits bulk_port and all patches stay on stdin).
+int startBulkServer() {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+      ::listen(fd, 4) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+    ::close(fd);
+    return 0;
+  }
+  int port = ntohs(addr.sin_port);
+  std::thread(bulkAcceptMain, fd).detach();
+  std::fprintf(stderr, "[b2b-engine] bulk: listening on 127.0.0.1:%d\n",
+               port);
+  return port;
+}
+
 // ------------------------------------------------------------- producer
 // Renders graph blocks ahead of the playhead into the device ring and
 // the tap ring. Lookahead ~6 blocks (60 ms) bounds command latency.
@@ -858,11 +1062,42 @@ void reporterMain() {
   int64_t tapCursor = 0;
   int64_t nextMeterFrame = devRate() / 5;  // 200 ms
   int64_t lastDebugNs = monoNs();
+  int64_t lastDipNs = 0;
+  // Frame-clock stall (lost) detection.
+  int64_t lastFrameSeen = -1;
+  int64_t lastAdvanceNs = monoNs();
+  bool lostSent = false;
+  int64_t lostSeq = 0;
   std::vector<float> tapBuf(size_t(block) * 4);
   while (!g_shutdown.load()) {
     g_reporterBeat.fetch_add(1, std::memory_order_relaxed);
     int64_t frame = curFrame();
     bool didWork = false;
+    if (frame != lastFrameSeen) {
+      lastFrameSeen = frame;
+      lastAdvanceNs = monoNs();
+      lostSent = false;
+    } else if (!lostSent && frame > 0 &&
+               monoNs() - lastAdvanceNs > 100000000LL) {
+      // The device clock stalled > 100 ms: report `lost` for every
+      // playing deck (the worklet's LostTime equivalent), once per
+      // stall episode.
+      lostSent = true;
+      double stallMs = (monoNs() - lastAdvanceNs) / 1e6;
+      GLock lk("rep-lost");
+      for (int d = 0; d < 4; ++d) {
+        Deck& dk = g_graph->decks[d];
+        if (!dk.playing) continue;
+        std::string s = "{\"t\":\"deck\",\"r\":\"lost\",\"deck\":" +
+                        std::to_string(d);
+        s += ",\"ms\":" + fmtNum(stallMs);
+        s += ",\"seq\":" + std::to_string(++lostSeq) + "}";
+        enqueueLine(s);
+      }
+      std::fprintf(stderr,
+                   "[b2b-engine] frame clock stalled %.0f ms (lost)\n",
+                   stallMs);
+    }
     while (tapCursor + block <= frame) {
       if (g_tapRing.peek(tapCursor, tapBuf.data(), block)) {
         sendTap(tapCursor, tapBuf.data(), block);
@@ -884,6 +1119,7 @@ void reporterMain() {
       int64_t cnt;
       double stripPeak[6];
       double limMin;
+      double dipFast = 0, dipSlow = 0;
       {
         GLock lk("rep-meter");
         peakL = g_graph->masterPeakL;
@@ -896,6 +1132,9 @@ void reporterMain() {
         g_graph->masterSq = 0;
         g_graph->masterCount = 0;
         g_graph->limMinGain = 1.0;
+        g_graph->limMain.minGr = 1.0;
+        dipFast = g_graph->masterRmsFast;
+        dipSlow = g_graph->masterRmsSlow;
       }
       double rms = cnt ? std::sqrt(sq / double(cnt)) : 0;
       std::string m = "{\"t\":\"master\",\"peakL\":" + fmtNum(peakL);
@@ -919,7 +1158,8 @@ void reporterMain() {
         s += ",\"bite\":" + fmtNum(bite) + "}";
         enqueueLine(s);
       }
-      // Deck 'ended' events.
+      // Deck events (ended / anchored / bend / starved / studio /
+      // studiostep / lost).
       std::vector<DeckEvent> evs;
       {
         GLock lk("rep-events");
@@ -930,6 +1170,23 @@ void reporterMain() {
         if (e.kind == 2) {
           s += "bend\",\"deck\":" + std::to_string(e.deck);
           s += ",\"k\":" + fmtNum(e.k) + "}";
+        } else if (e.kind == 3) {
+          s += "starved\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"pos\":" + fmtNum(e.posSec) + ",\"ms\":0}";
+        } else if (e.kind == 4) {
+          s += "studio\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"on\":";
+          s += e.on ? "true" : "false";
+          s += ",\"rate\":" + fmtNum(e.k) + "}";
+        } else if (e.kind == 5) {
+          s += "studiostep\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"ms\":" + fmtNum(e.k) + ",\"jog\":false";
+          s += ",\"settling\":false,\"omega\":0";
+          s += ",\"rate\":" + fmtNum(e.posSec) + "}";
+        } else if (e.kind == 6) {
+          s += "lost\",\"deck\":" + std::to_string(e.deck);
+          s += ",\"ms\":" + fmtNum(e.k);
+          s += ",\"seq\":" + std::to_string(e.atFrame) + "}";
         } else {
           s += e.kind == 1 ? "anchored" : "ended";
           s += "\",\"deck\":" + std::to_string(e.deck);
@@ -938,6 +1195,19 @@ void reporterMain() {
                "}";
         }
         enqueueLine(s);
+      }
+      // Master RMS dip report (diagnostics): the fast RMS fell far
+      // below the slow average while programme was audible.
+      {
+        int64_t now = monoNs();
+        if (dipSlow > 0.02 && dipFast < 0.35 * dipSlow &&
+            now - lastDipNs > 1000000000LL) {
+          lastDipNs = now;
+          std::string s = "{\"t\":\"dip\",\"fast\":" + fmtNum(dipFast);
+          s += ",\"slow\":" + fmtNum(dipSlow);
+          s += ",\"frame\":" + std::to_string(frame) + ",\"decks\":\"\"}";
+          enqueueLine(s);
+        }
       }
       didWork = true;
     }
@@ -954,7 +1224,7 @@ void reporterMain() {
           char b[96];
           std::snprintf(b, sizeof(b), " [d%d %s pos=%.2f]",
                         d, dk.playing ? "play" : "stop",
-                        dk.posAt(frame, double(devRate())));
+                        dk.reportPos(frame, double(devRate())));
           decksInfo += b;
         }
       }
@@ -1079,17 +1349,49 @@ int main(int argc, char** argv) {
                g_backend->mode().c_str(), g_backend->rate(),
                g_backend->outChannels());
 
+  g_bulkPort.store(startBulkServer());
   std::thread writer(writerMain);
   enqueueLine(helloJson());
+  if (g_cfg.exclusive) {
+    // Protocol completeness (the current page cannot request
+    // exclusive — spec 2.2/7): report honestly whether this backend
+    // actually holds the device exclusively.
+    if (std::string(g_backend->kind()) == "alsa") {
+      enqueueLine("{\"t\":\"card\",\"held\":true,\"why\":\"alsa "
+                  "direct open\"}");
+    } else {
+      std::string s = "{\"t\":\"card\",\"held\":false,\"why\":\"refused: "
+                      "exclusive mode is not available on the ";
+      s += g_backend->kind();
+      s += " backend\"}";
+      enqueueLine(s);
+    }
+  }
   std::thread reader(readerMain);
   std::thread producer(producerMain);
   std::thread reporter(reporterMain);
   // Watchdog: proves which subsystem is alive when something wedges.
   // try_lock only — it must never become part of a deadlock.
   std::thread watchdog([] {
+    rusage ruPrev{};
+    getrusage(RUSAGE_SELF, &ruPrev);
+    int64_t ruPrevNs = monoNs();
     while (!g_shutdown.load()) {
       std::this_thread::sleep_for(std::chrono::seconds(5));
       if (g_shutdown.load()) break;
+      rusage ruNow{};
+      getrusage(RUSAGE_SELF, &ruNow);
+      int64_t nowNs = monoNs();
+      double cpuSec =
+          (ruNow.ru_utime.tv_sec + ruNow.ru_stime.tv_sec) -
+          (ruPrev.ru_utime.tv_sec + ruPrev.ru_stime.tv_sec) +
+          ((ruNow.ru_utime.tv_usec + ruNow.ru_stime.tv_usec) -
+           (ruPrev.ru_utime.tv_usec + ruPrev.ru_stime.tv_usec)) / 1e6;
+      double cpuPct = nowNs > ruPrevNs
+                          ? cpuSec / ((nowNs - ruPrevNs) / 1e9) * 100
+                          : 0;
+      ruPrev = ruNow;
+      ruPrevNs = nowNs;
       long outq = -1;
       if (g_outMutex.try_lock()) {
         outq = long(g_outQueue.size());
@@ -1108,12 +1410,12 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,
                    "[b2b-engine] wd frame=%lld produced=%lld repBeat=%lld "
                    "outq=%ld graphBusy=%ld holder=%s held=%.1fs "
-                   "overs=%lld\n",
+                   "overs=%lld cpu=%.1f%%\n",
                    (long long)curFrame(),
                    (long long)g_producedFrame.load(),
                    (long long)g_reporterBeat.load(), outq, graphLocked,
                    holder ? holder : "?", heldSec,
-                   (long long)(g_backend ? g_backend->overs() : 0));
+                   (long long)(g_backend ? g_backend->overs() : 0), cpuPct);
     }
   });
   watchdog.detach();
