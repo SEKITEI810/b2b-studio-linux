@@ -84,6 +84,38 @@ cp launcher/b2b-studio launcher/install.sh "$OUT/"
 chmod +x "$OUT/b2b-studio" "$OUT/install.sh" "$OUT/app/B2B Studio"
 cp README.md "$OUT/"
 
+# --- 6. compatible audio engine ----------------------------------------------
+# Build the protocol-compatible engine in engine/ and install it where the
+# shell looks for it: <resources>/engine/b2b-engine. This step needs g++ and
+# make; the PipeWire/ALSA dev packages are optional — the engine compiles
+# with whichever backends their headers enable (null at minimum), and the
+# note below says which ones were compiled in. Without a compiler the step
+# is skipped and the package simply uses the WebAudio path, as before.
+ENGINE_BIN="$OUT/app/resources/engine/b2b-engine"
+if command -v g++ >/dev/null && command -v make >/dev/null; then
+  echo ">> building the compatible audio engine (engine/)"
+  BACKENDS="null"
+  if command -v pkg-config >/dev/null && pkg-config --exists libpipewire-0.3 2>/dev/null; then
+    BACKENDS="pipewire, $BACKENDS"
+  else
+    echo "   note: libpipewire-0.3-dev not found — PipeWire backend not compiled in (install it to enable)"
+  fi
+  if { command -v pkg-config >/dev/null && pkg-config --exists alsa 2>/dev/null; } || [ -f /usr/include/alsa/asoundlib.h ]; then
+    BACKENDS="alsa, $BACKENDS"
+  else
+    echo "   note: libasound2-dev not found — ALSA backend and mic capture not compiled in (install it to enable)"
+  fi
+  make -C engine clean >/dev/null
+  make -C engine
+  mkdir -p "$(dirname "$ENGINE_BIN")"
+  cp engine/b2b-engine "$ENGINE_BIN"
+  chmod +x "$ENGINE_BIN"
+  echo ">> engine installed at $ENGINE_BIN (backends: $BACKENDS)"
+else
+  echo ">> NOTE: g++ or make not found — skipping the audio engine build." >&2
+  echo "   The package will run on the WebAudio path. Install g++ and make, then re-run build.sh, to include the engine." >&2
+fi
+
 (cd dist && tar -czf ../B2B-Studio-linux.tar.gz B2B-Studio-linux)
 echo ">> done: dist/B2B-Studio-linux/ and B2B-Studio-linux.tar.gz"
 echo "   run:  cd dist/B2B-Studio-linux && ./install.sh && ./b2b-studio"

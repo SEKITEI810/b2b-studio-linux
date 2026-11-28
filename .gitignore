@@ -2,3 +2,5 @@ work/
 dist/
 B2B-Studio-linux.tar.gz
 *.exe
+engine/b2b-engine
+engine/*.o
