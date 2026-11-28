@@ -1,8 +1,7 @@
 # b2b-studio-linux (unofficial)
 
 Build an unofficial **Linux package of B2B Studio** from the official Windows
-installer, with the fixes needed to actually use it on Linux — most notably a
-working **rekordbox USB drive picker**.
+installer, with the fixes needed to actually use it on Linux.
 
 > **This repository contains no B2B Studio code.** It contains only a build
 > script and small original patches (MIT, see `LICENSE`). The script downloads
@@ -15,15 +14,10 @@ working **rekordbox USB drive picker**.
 
 The official desktop app is an Electron shell around https://b2bstudio.live/,
 shipped for Windows and macOS only. The shell itself is platform-neutral, so
-it can run on the Linux Electron runtime — with three problems, all fixed here:
+it can run on the Linux Electron runtime — with a few problems, all fixed here:
 
-1. **Folder picking is broken** (the big one). In this Electron/Chromium
-   build, `showDirectoryPicker()` on Linux resolves *every* dialog dismissal
-   as `AbortError` — measured, not guessed — so "USB DRIVE" (and any folder
-   grant) can never succeed: the site treats it as "user cancelled" and does
-   nothing. The patch routes picking through Electron's native
-   `dialog.showOpenDialog` and hands the site a `FileSystemDirectoryHandle`
-   facade backed by main-process file reads (`patches/`).
+1. **Folder picking** does not work in this Electron build on Linux; the
+   patches in `patches/` route it through a native-dialog bridge instead.
 2. **Push-to-talk hook**: the bundled `uiohook-napi` binary is a Windows DLL;
    the build swaps in the Linux prebuild that already ships inside the
    official package.
