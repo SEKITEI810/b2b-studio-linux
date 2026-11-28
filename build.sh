@@ -105,6 +105,11 @@ if command -v g++ >/dev/null && command -v make >/dev/null; then
   else
     echo "   note: libasound2-dev not found — ALSA backend and mic capture not compiled in (install it to enable)"
   fi
+  if command -v pkg-config >/dev/null && pkg-config --exists webrtc-audio-processing 2>/dev/null; then
+    echo "   mic echo cancellation: WebRTC APM"
+  else
+    echo "   note: libwebrtc-audio-processing-dev not found — mic AEC uses the built-in NLMS canceller"
+  fi
   make -C engine clean >/dev/null
   make -C engine
   mkdir -p "$(dirname "$ENGINE_BIN")"

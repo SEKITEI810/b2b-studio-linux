@@ -33,6 +33,9 @@ it can run on the Linux Electron runtime — with a few problems, all fixed here
 - For the bundled audio engine (see below): `g++` and `make`. Recommended
   for real audio backends: `libpipewire-0.3-dev` and `libasound2-dev` —
   without them the engine still builds, with a null (silent) backend only.
+  Optional: `libwebrtc-audio-processing-dev` enables WebRTC echo
+  cancellation on the mic path (a built-in NLMS canceller is used
+  otherwise).
 
 ## Build & run
 
@@ -52,18 +55,23 @@ reads the Electron version from the extracted app when available).
 
 The official pro-audio engine (`b2b-engine`) ships for Windows/macOS only,
 so this repo includes an original **protocol-compatible reimplementation**
-in `engine/` (C++17, no third-party dependencies). `build.sh` compiles it
+in `engine/` (C++17; optional system libraries only). `build.sh` compiles it
 and installs it as `resources/engine/b2b-engine` inside the package, where
 the shell picks it up automatically — no shell changes needed.
 
-It speaks the shell's engine protocol (hello/clock sync, position reports,
-deck playback from `alloc`/`patch` data, the mixer graph with gain
-automation, master limiter and meters, real post-mix tap output, basic mic
-capture) and renders to a real device through a **PipeWire** backend
-(preferred) or **ALSA**, with a null backend as fallback. Which backends
-were compiled in depends on the dev packages found at build time;
-`build.sh` prints them. See `engine/README.md` for the exact
-implemented-vs-stubbed split.
+It speaks the shell's full engine protocol: hello/clock sync, position
+reports, deck playback from `alloc`/`patch` data (stdio or the bulk TCP
+lane), jog/scratch with the deck worklet's platter physics, master-tempo /
+key time-stretching, the mixer graph with gain automation, channel-strip
+EQ/filter/fader laws, master isolator, beat FX and send FX (including a
+plate reverb), limiters with gain-reduction reports, real post-mix tap
+output, and mic capture with echo cancellation. It renders to a real
+device through a **PipeWire** backend (preferred, low-quantum with
+measured latency reporting and automatic recovery from device loss) or
+**ALSA**, with a null backend as fallback. Which backends were compiled in
+depends on the dev packages found at build time; `build.sh` prints them.
+See `engine/README.md` for the exact implemented-vs-remaining split and
+how it compares to the official engine.
 
 ## USB fallback (`usb-path.txt`)
 
@@ -74,12 +82,12 @@ then opens that path directly, no dialog involved.
 
 ## Known limitations
 
-- The bundled compatible engine is not the official one, and has its own
-  limits: no echo cancellation on the mic path, worklet FX/isolator
-  parameter semantics are passed through rather than modelled, key lock
-  has no time-stretching, and only shared output mode is supported. If
-  the engine is missing or fails to start, the booth falls back to the
-  WebAudio path.
+- The bundled compatible engine is not the official one. Remaining gaps
+  (details in `engine/README.md`): per-model mixer voicing for the
+  Xone/A9/M1 models beyond their trim laws, per-type BeatFx engines,
+  pedal DSP, and AEC3-generation echo cancellation (it uses WebRTC APM
+  or an NLMS canceller). If the engine is missing or fails to start, the
+  booth falls back to the WebAudio path.
 - Stream/record helper features are not available on Linux.
 - The app's built-in auto-updater may overwrite the repacked app when the
   official app updates; re-run `build.sh` after upstream releases.
