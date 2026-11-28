@@ -49,7 +49,7 @@ reads the Electron version from the extracted app when available).
 
 If the folder dialog still misbehaves on your system: quit the app, create
 `usb-path.txt` next to `b2b-studio` containing one line with the USB mount
-path, e.g. `/run/media/you/REKORDBOX U`, and start the app again — USB DRIVE
+path, e.g. `/run/media/you/REKORDBOX USB`, and start the app again — USB DRIVE
 then opens that path directly, no dialog involved.
 
 ## Known limitations
