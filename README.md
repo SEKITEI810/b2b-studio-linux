@@ -69,6 +69,11 @@ then opens that path directly, no dialog involved.
 - `tools/asar_extract.py` — minimal stdlib asar extractor
 - `launcher/` — `b2b-studio` launcher and the scheme `install.sh`
 
+## Disclosure
+
+This project was built with heavy AI assistance (Muse) — directed and
+tested on real hardware by the maintainer.
+
 ## Legal
 
 Patch code in this repository is MIT-licensed. B2B Studio itself is
