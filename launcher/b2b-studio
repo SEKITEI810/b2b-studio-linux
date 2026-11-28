@@ -1,0 +1,4 @@
+#!/bin/bash
+# Unofficial Linux launcher for B2B Studio (prototype)
+cd "$(dirname "$0")/app"
+exec './B2B Studio' --no-sandbox --ozone-platform=x11 "$@"
