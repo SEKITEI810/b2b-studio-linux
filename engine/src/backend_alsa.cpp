@@ -33,8 +33,13 @@ class AlsaBackend : public AudioBackend {
     const char* devName = "default";
     if (const char* env = std::getenv("B2B_ENGINE_ALSA_DEVICE")) devName = env;
     snd_pcm_t* pcm = nullptr;
-    if (snd_pcm_open(&pcm, devName, SND_PCM_STREAM_PLAYBACK, 0) < 0)
+    int oerr = snd_pcm_open(&pcm, devName, SND_PCM_STREAM_PLAYBACK, 0);
+    if (oerr < 0) {
+      std::fprintf(stderr, "[b2b-engine] alsa: snd_pcm_open(\"%s\") failed: "
+                           "%s\n",
+                   devName, snd_strerror(oerr));
       return false;
+    }
     pcm_ = pcm;
     name_ = devName;
 
@@ -45,6 +50,10 @@ class AlsaBackend : public AudioBackend {
     snd_pcm_hw_params_any(pcm_, hw);
     snd_pcm_hw_params_set_access(pcm_, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
     if (snd_pcm_hw_params_set_format(pcm_, hw, SND_PCM_FORMAT_FLOAT_LE) < 0) {
+      std::fprintf(stderr,
+                   "[b2b-engine] alsa: FLOAT_LE format not accepted by "
+                   "\"%s\"\n",
+                   devName);
       snd_pcm_close(pcm_);
       pcm_ = nullptr;
       return false;
@@ -55,7 +64,10 @@ class AlsaBackend : public AudioBackend {
     snd_pcm_hw_params_set_period_size_near(pcm_, hw, &period, nullptr);
     snd_pcm_uframes_t buffer = period * 8;
     snd_pcm_hw_params_set_buffer_size_near(pcm_, hw, &buffer);
-    if (snd_pcm_hw_params(pcm_, hw) < 0) {
+    int herr = snd_pcm_hw_params(pcm_, hw);
+    if (herr < 0) {
+      std::fprintf(stderr, "[b2b-engine] alsa: hw_params failed: %s\n",
+                   snd_strerror(herr));
       snd_pcm_close(pcm_);
       pcm_ = nullptr;
       return false;
@@ -237,8 +249,15 @@ AudioBackend* makeAlsaBackend(const EngineConfig& cfg) {
 
 #else  // !HAVE_ALSA
 
+#include <cstdio>
+
 #include "backend.hpp"
 
-AudioBackend* makeAlsaBackend(const EngineConfig&) { return nullptr; }
+AudioBackend* makeAlsaBackend(const EngineConfig&) {
+  std::fprintf(stderr,
+               "[b2b-engine] alsa: not compiled in (build with "
+               "libasound2-dev installed to enable it)\n");
+  return nullptr;
+}
 
 #endif  // HAVE_ALSA

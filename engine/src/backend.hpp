@@ -136,6 +136,12 @@ class AudioBackend {
   virtual std::string openedDeviceName() const = 0;
   virtual std::string mode() const = 0;  // "shared" | "exclusive" | "lowlat"
   virtual int64_t currentFrame() const = 0;  // frames consumed by device
+  // True when the device path is established (e.g. a PipeWire stream
+  // got linked to a node) even if frames have not started flowing yet.
+  // Used by the startup probe: a linked-but-slow device is preferable
+  // to the null backend, which guarantees silence.
+  virtual bool deviceLinked() const { return true; }
+  virtual bool hadError() const { return false; }  // fatal device error
   virtual int64_t overs() const { return 0; }  // xruns/underruns
   virtual double latencyMs() const { return 10.0; }
 };

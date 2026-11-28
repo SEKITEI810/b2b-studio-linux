@@ -6,13 +6,18 @@
 // Device matching (spec 9.4): Audio/Sink nodes are enumerated from the
 // registry; --device is matched against node.description (exact, then
 // substring) and node.name; the stream targets the match via
-// PW_KEY_TARGET_OBJECT (object serial). hello.device reports the
-// description of the sink actually used (matched or default).
+// PW_KEY_TARGET_OBJECT (object serial). With no --device, the default
+// sink is resolved from the "default" metadata (default.audio.sink)
+// and pinned the same way, so routing is deterministic and
+// hello.device truthfully reports the sink actually used. Only when
+// neither a match nor a default can be resolved is the stream left
+// unpinned (session-manager default routing) and reported as such.
 //
-// If no session manager links the stream, the process callback never
-// fires and currentFrame() stays 0; main() probes for frame advance
-// and falls back to ALSA/null in that case.
+// Every failure point logs its reason to stderr: a bare "unavailable"
+// from the factory gave no clue when a user's machine fell back to the
+// null backend (2026-11-29 field report).
 #ifdef HAVE_PIPEWIRE
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/param.h>
@@ -20,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -43,11 +49,16 @@ struct PwData {
   pw_registry* registry = nullptr;
   spa_hook registryListener{};
   spa_hook coreListener{};
+  pw_metadata* metadata = nullptr;
+  spa_hook metadataListener{};
+  bool metadataBound = false;
+  std::string defaultSinkName;  // node.name of the default audio sink
   pw_stream* stream = nullptr;
   spa_hook streamListener{};
   std::vector<SinkInfo> sinks;
   bool synced = false;
   bool streamError = false;
+  std::atomic<int> streamState{PW_STREAM_STATE_UNCONNECTED};
   FrameRing* ring = nullptr;
   std::atomic<int64_t>* frameCounter = nullptr;
   int channels = 2;
@@ -57,6 +68,50 @@ void registryGlobal(void* data, uint32_t id, uint32_t /*permissions*/,
                     const char* type, uint32_t /*version*/,
                     const spa_dict* props) {
   auto* d = static_cast<PwData*>(data);
+  if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
+    // Bind only the "default" metadata object: it carries
+    // default.audio.sink, which identifies the system default sink.
+    const char* name = spa_dict_lookup(props, "metadata.name");
+    if (name && std::strcmp(name, "default") == 0 && !d->metadataBound) {
+      d->metadataBound = true;
+      auto* md = static_cast<pw_metadata*>(pw_registry_bind(
+          d->registry, id, type, PW_VERSION_METADATA, 0));
+      if (md) {
+        d->metadata = md;
+        static const pw_metadata_events kMetadataEvents = [] {
+          pw_metadata_events e{};
+          e.version = PW_VERSION_METADATA_EVENTS;
+          e.property = [](void* mdata, uint32_t /*subject*/,
+                          const char* key, const char* /*type*/,
+                          const char* value) -> int {
+            auto* dd = static_cast<PwData*>(mdata);
+            if (!key || std::strcmp(key, "default.audio.sink") != 0 ||
+                !value)
+              return 0;
+            // value is JSON: {"name":"alsa_output...."}
+            std::string v = value;
+            auto np = v.find("\"name\"");
+            if (np == std::string::npos) return 0;
+            auto colon = v.find(':', np);
+            if (colon == std::string::npos) return 0;
+            auto q1 = v.find('"', colon);
+            if (q1 == std::string::npos) return 0;
+            auto q2 = v.find('"', q1 + 1);
+            if (q2 == std::string::npos) return 0;
+            dd->defaultSinkName = v.substr(q1 + 1, q2 - q1 - 1);
+            std::fprintf(stderr,
+                         "[b2b-engine] pipewire: default sink is \"%s\"\n",
+                         dd->defaultSinkName.c_str());
+            return 0;
+          };
+          return e;
+        }();
+        pw_metadata_add_listener(md, &d->metadataListener,
+                                 &kMetadataEvents, d);
+      }
+    }
+    return;
+  }
   if (std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) return;
   const char* cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
   if (!cls || std::strcmp(cls, "Audio/Sink") != 0) return;
@@ -97,9 +152,14 @@ void streamProcess(void* data) {
   d->frameCounter->fetch_add(n, std::memory_order_relaxed);
 }
 
-void streamStateChanged(void* data, pw_stream_state /*old*/,
+void streamStateChanged(void* data, pw_stream_state old,
                         pw_stream_state state, const char* error) {
   auto* d = static_cast<PwData*>(data);
+  d->streamState.store(int(state), std::memory_order_relaxed);
+  std::fprintf(stderr,
+               "[b2b-engine] pipewire: stream state %d -> %d (node %u)\n",
+               int(old), int(state),
+               d->stream ? pw_stream_get_node_id(d->stream) : PW_ID_ANY);
   if (state == PW_STREAM_STATE_ERROR) {
     d->streamError = true;
     std::fprintf(stderr, "[b2b-engine] pipewire: stream error: %s\n",
@@ -148,13 +208,30 @@ class PipeWireBackend : public AudioBackend {
     d_.frameCounter = &frame_;
     d_.channels = cfg_.channels;
     d_.loop = pw_thread_loop_new("b2b-engine", nullptr);
-    if (!d_.loop) return false;
+    if (!d_.loop) {
+      std::fprintf(stderr,
+                   "[b2b-engine] pipewire: pw_thread_loop_new failed\n");
+      return false;
+    }
     d_.context = pw_context_new(pw_thread_loop_get_loop(d_.loop), nullptr, 0);
-    if (!d_.context) return fail();
-    if (pw_thread_loop_start(d_.loop) != 0) return fail();
+    if (!d_.context) {
+      std::fprintf(stderr, "[b2b-engine] pipewire: pw_context_new failed\n");
+      return fail();
+    }
+    if (pw_thread_loop_start(d_.loop) != 0) {
+      std::fprintf(stderr,
+                   "[b2b-engine] pipewire: pw_thread_loop_start failed\n");
+      return fail();
+    }
     pw_thread_loop_lock(d_.loop);
     d_.core = pw_context_connect(d_.context, nullptr, 0);
     if (!d_.core) {
+      std::fprintf(stderr,
+                   "[b2b-engine] pipewire: pw_context_connect failed "
+                   "(daemon unreachable? XDG_RUNTIME_DIR=%s)\n",
+                   std::getenv("XDG_RUNTIME_DIR")
+                       ? std::getenv("XDG_RUNTIME_DIR")
+                       : "<unset>");
       pw_thread_loop_unlock(d_.loop);
       return fail();
     }
@@ -165,32 +242,58 @@ class PipeWireBackend : public AudioBackend {
     pw_core_sync(d_.core, PW_ID_CORE, 0);
     // Wait (bounded) for the initial global scan.
     auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (!d_.synced && std::chrono::steady_clock::now() < deadline)
       pw_thread_loop_timed_wait(d_.loop, 1);
+    if (!d_.synced)
+      std::fprintf(stderr,
+                   "[b2b-engine] pipewire: core sync timed out; continuing "
+                   "with %zu sink(s)\n",
+                   d_.sinks.size());
+    // The default-sink metadata can arrive slightly after the node
+    // scan; when no device was requested it decides our target, so
+    // give it one more short round before giving up on it.
+    if (cfg_.device.empty() && d_.defaultSinkName.empty() &&
+        !d_.sinks.empty()) {
+      pw_core_sync(d_.core, PW_ID_CORE, 0);
+      auto mdDeadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+      while (d_.defaultSinkName.empty() &&
+             std::chrono::steady_clock::now() < mdDeadline)
+        pw_thread_loop_timed_wait(d_.loop, 1);
+    }
     pw_thread_loop_unlock(d_.loop);
 
-    // Pick the target sink.
-    const SinkInfo* match = nullptr;
-    const SinkInfo* fallback = d_.sinks.empty() ? nullptr : &d_.sinks[0];
+    // Pick the target sink: explicit request first (exact description,
+    // then substring over description/name); otherwise the system
+    // default resolved from metadata. Pinning the default too makes
+    // routing deterministic and hello.device truthful.
+    const SinkInfo* target = nullptr;
     if (!cfg_.device.empty()) {
       for (const auto& s : d_.sinks)
-        if (s.description == cfg_.device) { match = &s; break; }
-      if (!match)
+        if (s.description == cfg_.device) { target = &s; break; }
+      if (!target)
         for (const auto& s : d_.sinks)
           if (s.description.find(cfg_.device) != std::string::npos ||
               s.name.find(cfg_.device) != std::string::npos) {
-            match = &s;
+            target = &s;
             break;
           }
+    } else if (!d_.defaultSinkName.empty()) {
+      for (const auto& s : d_.sinks)
+        if (s.name == d_.defaultSinkName) { target = &s; break; }
     }
-    const SinkInfo* used = match ? match : fallback;
-    openedName_ = used ? used->description : std::string("PipeWire default");
-    targetSerial_ = match ? match->serial : "";
+    targetSerial_ = target ? target->serial : "";
+    openedName_ = target ? target->description
+                         : std::string("PipeWire default");
     std::fprintf(stderr,
-                 "[b2b-engine] pipewire: %zu sink(s), target=\"%s\" "
-                 "requested=\"%s\"\n",
-                 d_.sinks.size(), openedName_.c_str(), cfg_.device.c_str());
+                 "[b2b-engine] pipewire: %zu sink(s), default=\"%s\" "
+                 "target=\"%s\" serial=%s requested=\"%s\"\n",
+                 d_.sinks.size(), d_.defaultSinkName.c_str(),
+                 openedName_.c_str(),
+                 targetSerial_.empty() ? "<unpinned>"
+                                       : targetSerial_.c_str(),
+                 cfg_.device.c_str());
     return true;
   }
 
@@ -208,6 +311,7 @@ class PipeWireBackend : public AudioBackend {
     d_.stream = pw_stream_new_simple(pw_thread_loop_get_loop(d_.loop),
                                      "b2b-engine", props, &streamEvents_, &d_);
     if (!d_.stream) {
+      std::fprintf(stderr, "[b2b-engine] pipewire: pw_stream_new failed\n");
       pw_thread_loop_unlock(d_.loop);
       return false;
     }
@@ -245,6 +349,11 @@ class PipeWireBackend : public AudioBackend {
       pw_stream_destroy(d_.stream);
       d_.stream = nullptr;
     }
+    if (d_.metadata) {
+      spa_hook_remove(&d_.metadataListener);
+      pw_proxy_destroy(reinterpret_cast<pw_proxy*>(d_.metadata));
+      d_.metadata = nullptr;
+    }
     if (d_.registry) {
       spa_hook_remove(&d_.registryListener);
       pw_proxy_destroy(reinterpret_cast<pw_proxy*>(d_.registry));
@@ -276,6 +385,12 @@ class PipeWireBackend : public AudioBackend {
   int64_t currentFrame() const override {
     return frame_.load(std::memory_order_relaxed);
   }
+  bool deviceLinked() const override {
+    int s = d_.streamState.load(std::memory_order_relaxed);
+    return (s == PW_STREAM_STATE_PAUSED || s == PW_STREAM_STATE_STREAMING) &&
+           !d_.streamError;
+  }
+  bool hadError() const override { return d_.streamError; }
   double latencyMs() const override { return 10.0; }
   bool streamError() const { return d_.streamError; }
 
@@ -313,8 +428,15 @@ AudioBackend* makePipeWireBackend(const EngineConfig& cfg) {
 
 #else  // !HAVE_PIPEWIRE
 
+#include <cstdio>
+
 #include "backend.hpp"
 
-AudioBackend* makePipeWireBackend(const EngineConfig&) { return nullptr; }
+AudioBackend* makePipeWireBackend(const EngineConfig&) {
+  std::fprintf(stderr,
+               "[b2b-engine] pipewire: not compiled in (build with "
+               "libpipewire-0.3-dev installed to enable it)\n");
+  return nullptr;
+}
 
 #endif  // HAVE_PIPEWIRE

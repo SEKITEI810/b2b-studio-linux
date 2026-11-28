@@ -15,15 +15,27 @@ capture is unavailable). On top of that:
 ### Backends (M4) — `src/backend.hpp` + three implementations
 
 Selection order: PipeWire → ALSA → null, each gated by a frame-advance
-probe; `B2B_ENGINE_BACKEND=pipewire|alsa|null` forces one.
+probe (PipeWire gets a patient 2.5 s window; a stream that is linked
+but has not flowed yet is kept rather than falling back to silence);
+`B2B_ENGINE_BACKEND=pipewire|alsa|null` forces one. Every backend
+failure logs its reason to stderr — including the not-compiled-in
+case, which prints which dev package to install. (A field report of
+"no sound until a device is picked in Audio settings" traced back to
+a build with neither dev package installed: both factories were
+stubs, every session silently ran on the null backend, and the only
+sound came from the browser path after a device was chosen.)
 
 - **PipeWire** (`backend_pw.cpp`, built when libpipewire-0.3 headers are
   present): registry sink enumeration, `--device` matched against sink
   descriptions (exact, then substring) and pinned via
-  `PW_KEY_TARGET_OBJECT`; F32_LE 48000 stream; the RT process callback
-  only reads the frame ring. `hello.device` reports the sink's
-  description. Verified standalone against a private pipewire +
-  wireplumber daemon with a null sink: playback completed and a monitor
+  `PW_KEY_TARGET_OBJECT`; with no `--device`, the default sink is
+  resolved from the `default` metadata (`default.audio.sink`) and
+  pinned the same way, so routing is deterministic. F32_LE 48000
+  stream; the RT process callback only reads the frame ring.
+  `hello.device` reports the sink actually used. Verified standalone
+  against a private pipewire + wireplumber daemon with two null sinks
+  (default ≠ first-registered): the empty-device path opens the
+  default sink, the named path opens the named sink, and a monitor
   capture of the sink measured the test tone at the expected level.
 - **ALSA** (`backend_alsa.cpp`): opens the `default` PCM (which routes
   to PipeWire/PulseAudio on most desktops), FLOAT_LE, 48000 Hz, period

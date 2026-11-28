@@ -943,8 +943,26 @@ int main(int argc, char** argv) {
       cand->stop();
       continue;
     }
-    int probeMs = kind == "pipewire" ? 900 : 400;
+    // PipeWire gets a patient probe: on a real desktop the session
+    // manager can take a second or more to link a stream to a pro
+    // interface (profile probing), and the old 900 ms window fell
+    // back to the null backend — guaranteed silence — on the user's
+    // machine (2026-11-29 field report).
+    int probeMs = kind == "pipewire" ? 2500 : 400;
     if (!probeBackend(cand.get(), probeMs)) {
+      // A PipeWire stream that is linked (PAUSED/STREAMING with a
+      // node) but has not flowed yet is still preferable to the null
+      // backend: the link exists, the graph will run, and falling
+      // back would guarantee silence for the whole session.
+      if (kind == "pipewire" && cand->deviceLinked() &&
+          !cand->hadError()) {
+        std::fprintf(stderr,
+                     "[b2b-engine] backend pipewire: stream linked but "
+                     "frames not advancing yet; keeping it rather than "
+                     "falling back to silence\n");
+        g_backend = std::move(cand);
+        break;
+      }
       std::fprintf(stderr,
                    "[b2b-engine] backend %s: frames not advancing, "
                    "falling back\n",
