@@ -16,8 +16,23 @@ done
 
 mkdir -p "$WORK"
 
+# --- arguments ---------------------------------------------------------------
+# Usage: ./build.sh [--pro-audio] [path/to/installer.exe]
+#   --pro-audio     install the Pro Audio engine ENABLED. By default the
+#                   engine is installed DISABLED (WebAudio is the default
+#                   audio path); see launcher/pro-audio.sh. Setting the
+#                   environment variable B2B_PRO_AUDIO=1 is equivalent.
+PRO_AUDIO=${B2B_PRO_AUDIO:-0}
+INSTALLER=
+for arg in "$@"; do
+  case "$arg" in
+    --pro-audio) PRO_AUDIO=1 ;;
+    -*) echo "unknown option: $arg (usage: ./build.sh [--pro-audio] [installer.exe])" >&2; exit 2 ;;
+    *) [ -z "$INSTALLER" ] && INSTALLER=$arg ;;
+  esac
+done
+
 # --- 1. official installer -------------------------------------------------
-INSTALLER=${1:-}
 if [ -z "$INSTALLER" ]; then
   INSTALLER="$WORK/B2B-Studio-setup.exe"
   if [ ! -f "$INSTALLER" ]; then
@@ -80,18 +95,27 @@ cp -r "$WINAPP/resources/." "$OUT/app/resources/"
 rm -f "$OUT/app/resources/app.asar"
 cp -r "$WORK/app-patched" "$OUT/app/resources/app"
 
-cp launcher/b2b-studio launcher/install.sh "$OUT/"
-chmod +x "$OUT/b2b-studio" "$OUT/install.sh" "$OUT/app/B2B Studio"
+cp launcher/b2b-studio launcher/install.sh launcher/pro-audio.sh "$OUT/"
+chmod +x "$OUT/b2b-studio" "$OUT/install.sh" "$OUT/pro-audio.sh" "$OUT/app/B2B Studio"
 cp README.md "$OUT/"
 
-# --- 6. compatible audio engine ----------------------------------------------
-# Build the protocol-compatible engine in engine/ and install it where the
-# shell looks for it: <resources>/engine/b2b-engine. This step needs g++ and
-# make; the PipeWire/ALSA dev packages are optional — the engine compiles
-# with whichever backends their headers enable (null at minimum), and the
-# note below says which ones were compiled in. Without a compiler the step
-# is skipped and the package simply uses the WebAudio path, as before.
-ENGINE_BIN="$OUT/app/resources/engine/b2b-engine"
+# --- 6. compatible audio engine (optional, OFF by default) --------------------
+# Build the protocol-compatible engine in engine/ and install it into the
+# package's <resources>/engine/. The engine is optional and OFF BY DEFAULT:
+# unless --pro-audio is given, the binary is installed as
+# "b2b-engine.disabled", which the shell does not pick up, so the package
+# runs on the standard WebAudio path. An install can be switched at any
+# time with ./pro-audio.sh on|off inside the package (restart the app
+# afterwards). This step needs g++ and make; the PipeWire/ALSA dev
+# packages are optional — the engine compiles with whichever backends
+# their headers enable (null at minimum), and the notes below say which
+# ones were compiled in. Without a compiler the engine is left out
+# entirely and the package is WebAudio-only.
+if [ "$PRO_AUDIO" = 1 ]; then
+  ENGINE_BIN="$OUT/app/resources/engine/b2b-engine"
+else
+  ENGINE_BIN="$OUT/app/resources/engine/b2b-engine.disabled"
+fi
 if command -v g++ >/dev/null && command -v make >/dev/null; then
   echo ">> building the compatible audio engine (engine/)"
   BACKENDS="null"
@@ -115,10 +139,19 @@ if command -v g++ >/dev/null && command -v make >/dev/null; then
   mkdir -p "$(dirname "$ENGINE_BIN")"
   cp engine/b2b-engine "$ENGINE_BIN"
   chmod +x "$ENGINE_BIN"
-  echo ">> engine installed at $ENGINE_BIN (backends: $BACKENDS)"
+  if [ "$PRO_AUDIO" = 1 ]; then
+    echo ">> engine installed ENABLED at $ENGINE_BIN (backends: $BACKENDS)"
+    echo "   Pro Audio is ON for this package; disable it with ./pro-audio.sh off inside the package."
+  else
+    echo ">> engine installed DISABLED at $ENGINE_BIN (backends: $BACKENDS)"
+    echo "   Pro Audio engine skipped by default — WebAudio is the default audio path."
+    echo "   Enable it with ./pro-audio.sh on inside the package (then restart the app),"
+    echo "   or pass --pro-audio to build.sh to install it enabled."
+  fi
 else
   echo ">> NOTE: g++ or make not found — skipping the audio engine build." >&2
-  echo "   The package will run on the WebAudio path. Install g++ and make, then re-run build.sh, to include the engine." >&2
+  echo "   The package will run on the WebAudio path only (no Pro Audio engine included)." >&2
+  echo "   Install g++ and make, then re-run build.sh, to include the (optional) engine." >&2
 fi
 
 (cd dist && tar -czf ../B2B-Studio-linux.tar.gz B2B-Studio-linux)

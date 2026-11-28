@@ -30,12 +30,13 @@ it can run on the Linux Electron runtime — with a few problems, all fixed here
 
 - Linux x86_64
 - `curl`, `unzip`, `7z` (p7zip), `python3`, `bash`
-- For the bundled audio engine (see below): `g++` and `make`. Recommended
-  for real audio backends: `libpipewire-0.3-dev` and `libasound2-dev` —
-  without them the engine still builds, with a null (silent) backend only.
-  Optional: `libwebrtc-audio-processing-dev` enables WebRTC echo
-  cancellation on the mic path (a built-in NLMS canceller is used
-  otherwise).
+- Only for the optional Pro Audio engine (see below): `g++` and `make`.
+  Recommended for real audio backends: `libpipewire-0.3-dev` and
+  `libasound2-dev` — without them the engine still builds, with a null
+  (silent) backend only. Optional: `libwebrtc-audio-processing-dev`
+  enables WebRTC echo cancellation on the mic path (a built-in NLMS
+  canceller is used otherwise). None of this is needed for the default
+  WebAudio build.
 
 ## Build & run
 
@@ -48,16 +49,37 @@ cd dist/B2B-Studio-linux
 ./b2b-studio
 ```
 
+The default build uses the standard **WebAudio** audio path. The native
+Pro Audio engine is optional and **off by default**; enable it at build
+time with `./build.sh --pro-audio`, or on an existing install with
+`./pro-audio.sh on` inside the package (restart the app afterwards). See
+"Audio engine" below.
+
 Verified against B2B Studio **2.7.2** / Electron **45.3.2** (the build script
 reads the Electron version from the extracted app when available).
 
-## Audio engine
+## Audio engine (optional, off by default)
+
+B2B Studio normally renders audio in the browser (WebAudio). That is the
+default in this package too, and the recommended configuration.
 
 The official pro-audio engine (`b2b-engine`) ships for Windows/macOS only,
-so this repo includes an original **protocol-compatible reimplementation**
-in `engine/` (C++17; optional system libraries only). `build.sh` compiles it
-and installs it as `resources/engine/b2b-engine` inside the package, where
-the shell picks it up automatically — no shell changes needed.
+so this repo also includes an original **protocol-compatible
+reimplementation** in `engine/` (C++17; optional system libraries only)
+that can take over rendering natively. It is **experimental and off by
+default**: `build.sh` compiles it but installs it disabled
+(`resources/engine/b2b-engine.disabled`), where the shell ignores it.
+Enable it in either of two ways, then restart the app:
+
+```bash
+./build.sh --pro-audio          # at build time, or:
+cd dist/B2B-Studio-linux
+./pro-audio.sh on               # on an existing install ('off' / 'status' too)
+```
+
+`./pro-audio.sh off` returns the install to the WebAudio path. When
+enabled, the shell picks the engine up automatically as
+`resources/engine/b2b-engine` — no shell changes needed.
 
 It speaks the shell's full engine protocol: hello/clock sync, position
 reports, deck playback from `alloc`/`patch` data (stdio or the bulk TCP
@@ -82,12 +104,15 @@ then opens that path directly, no dialog involved.
 
 ## Known limitations
 
-- The bundled compatible engine is not the official one. Remaining gaps
-  (details in `engine/README.md`): per-model mixer voicing for the
-  Xone/A9/M1 models beyond their trim laws, per-type BeatFx engines,
-  pedal DSP, and AEC3-generation echo cancellation (it uses WebRTC APM
-  or an NLMS canceller). If the engine is missing or fails to start, the
-  booth falls back to the WebAudio path.
+- Audio renders through the standard WebAudio path by default. The
+  bundled compatible engine is an optional extra (see "Audio engine"
+  above) and is not the official one; if you enable it, expect rough
+  edges — remaining gaps (details in `engine/README.md`) include
+  per-model mixer voicing for the Xone/A9/M1 models beyond their trim
+  laws, per-type BeatFx engines, pedal DSP, and AEC3-generation echo
+  cancellation (it uses WebRTC APM or an NLMS canceller). If the engine
+  is disabled, missing, or fails to start, the booth uses the WebAudio
+  path.
 - Stream/record helper features are not available on Linux.
 - The app's built-in auto-updater may overwrite the repacked app when the
   official app updates; re-run `build.sh` after upstream releases.
@@ -99,9 +124,11 @@ then opens that path directly, no dialog involved.
 - `patches/` — `main-patch.js` (IPC + injection), `preload-patch.js`
   (bridge), `pickpatch.js` (the in-page picker replacement)
 - `tools/asar_extract.py` — minimal stdlib asar extractor
-- `launcher/` — `b2b-studio` launcher and the scheme `install.sh`
-- `engine/` — the protocol-compatible audio engine (C++), built and
-  bundled by `build.sh`; see `engine/README.md`
+- `launcher/` — `b2b-studio` launcher, the scheme `install.sh`, and
+  `pro-audio.sh` (the Pro Audio engine on/off toggle shipped in the
+  package)
+- `engine/` — the optional protocol-compatible audio engine (C++),
+  built and bundled (disabled) by `build.sh`; see `engine/README.md`
 
 ## Disclosure
 
